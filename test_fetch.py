@@ -1,48 +1,229 @@
+import base64
 import json
 import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 import fetch
 
 
-class RemoteQuotaTests(unittest.TestCase):
-    def test_remote_claude_never_reads_local_credentials(self):
-        account = {'label': 'Claude', 'kind': 'claude', 'dir': '~/.claude-sub', 'on': 'work'}
-        result = {'bars': [{'name': '7d', 'used': 79, 'resets': None}], 'error': None}
-        with patch.object(fetch.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, json.dumps(result), '')) as run, patch.object(fetch, 'claude', side_effect=AssertionError('local credentials read')):
-            data = fetch.read(account)
-        self.assertEqual(data['bars'], result['bars'])
-        self.assertEqual(data['machine'], 'work')
+def jwt(claims):
+    body = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    return f"x.{body}.y"
+
+
+class Home:
+    """A throwaway $HOME with logins in it."""
+
+    def __init__(self, test):
+        self.dir = tempfile.TemporaryDirectory()
+        test.addCleanup(self.dir.cleanup)
+        self.path = Path(self.dir.name)
+        patcher = patch.object(fetch, "HOME", self.path)
+        patcher.start()
+        test.addCleanup(patcher.stop)
+
+    def claude(self, name, plan="max", tier="default_claude_max_20x", uuid="u1", token="t", in_home_json=False):
+        d = self.path / name
+        d.mkdir()
+        (d / ".credentials.json").write_text(json.dumps(
+            {"claudeAiOauth": {"accessToken": token, "subscriptionType": plan, "rateLimitTier": tier}}))
+        if uuid:
+            target = self.path / ".claude.json" if in_home_json else d / ".claude.json"
+            target.write_text(json.dumps({"oauthAccount": {"accountUuid": uuid}}))
+        return str(d)
+
+    def codex(self, name, mode="chatgpt", plan="plus", account="a1"):
+        d = self.path / name
+        d.mkdir()
+        auth = {"auth_mode": mode, "OPENAI_API_KEY": None}
+        if mode == "chatgpt":
+            auth["tokens"] = {"access_token": "t", "account_id": account,
+                              "id_token": jwt({"https://api.openai.com/auth": {"chatgpt_plan_type": plan}})}
+        (d / "auth.json").write_text(json.dumps(auth))
+        return str(d)
+
+
+class DiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.home = Home(self)
+        patcher = patch.object(fetch.sys, "platform", "linux")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_finds_every_login_and_skips_the_rest(self):
+        self.home.claude(".claude", plan="enterprise", tier="default_claude_zero", uuid="e")
+        (self.home.path / ".claude-aws").mkdir()  # no OAuth login
+        self.home.codex(".codex", mode="apikey")
+        self.home.codex(".codex-sub", plan="self_serve_business_prolite")
+        (self.home.path / ".claude.json").write_text("{}")  # a file, not a login dir
+        labels = sorted(a["label"] for a in fetch.discover())
+        self.assertEqual(labels, ["Claude Ent", "Codex Business Prolite"])
+
+    def test_claude_label_carries_plan_and_multiplier(self):
+        self.home.claude(".claude")
+        self.assertEqual(fetch.discover()[0]["label"], "Claude Max 20x")
+
+    def test_same_label_gets_a_directory_suffix(self):
+        self.home.claude(".claude", plan="pro", tier="", uuid="a")
+        self.home.claude(".claude-work", plan="pro", tier="", uuid="b")
+        self.assertEqual(sorted(a["label"] for a in fetch.discover()), ["Claude Pro·claude", "Claude Pro·work"])
+
+    def test_identity_is_stable_and_hides_the_account_id(self):
+        self.home.claude(".claude", uuid="secret-uuid")
+        who = fetch.discover()[0]["who"]
+        self.assertNotIn("secret", who)
+        self.assertEqual(who, fetch.short("secret-uuid"))
+
+    def test_default_dir_falls_back_to_home_claude_json(self):
+        self.home.claude(".claude", uuid="home-uuid", in_home_json=True)
+        self.assertEqual(fetch.discover()[0]["who"], fetch.short("home-uuid"))
+
+    def test_env_dir_is_included(self):
+        d = self.home.claude("elsewhere", uuid="z")
+        with patch.dict(fetch.os.environ, {"CLAUDE_CONFIG_DIR": d}):
+            self.assertEqual([a["dir"] for a in fetch.discover()], [d])
+
+    def test_macos_default_keychain_entry_is_only_for_the_default_dir(self):
+        default, other = str(self.home.path / ".claude"), str(self.home.path / ".claude-aws")
+        (self.home.path / ".claude").mkdir()
+        (self.home.path / ".claude-aws").mkdir()
+        secret = json.dumps({"claudeAiOauth": {"accessToken": "t"}})
+
+        def security(cmd, **kw):
+            hit = cmd[cmd.index("-s") + 1] == "Claude Code-credentials"
+            return subprocess.CompletedProcess(cmd, 0 if hit else 44, secret if hit else "", "")
+
+        with patch.object(fetch.sys, "platform", "darwin"), patch.object(fetch.subprocess, "run", side_effect=security):
+            self.assertIsNotNone(fetch.claude_oauth(default))
+            self.assertIsNone(fetch.claude_oauth(other))
+
+
+class ProjectionTests(unittest.TestCase):
+    DAY = 86400
+
+    def test_mid_window(self):
+        start, win = 0, 7 * self.DAY
+        bar = {"used": 40, "window": win, "resets": start + win}
+        fetch.project(bar, start + 3.5 * self.DAY)  # 40% in half the window: 80% by reset
+        self.assertEqual(bar["projected"], 20.0)
+        self.assertIsNone(bar["runs_out"])
+
+    def test_runs_out_before_reset(self):
+        win = 7 * self.DAY
+        bar = {"used": 60, "window": win, "resets": win}
+        fetch.project(bar, 3 * self.DAY)  # 60% in 3 days: empty on day 5
+        self.assertEqual(bar["projected"], 0.0)
+        self.assertEqual(bar["runs_out"], 5 * self.DAY)
+
+    def test_too_early_unknown_or_rolled_over_has_no_projection(self):
+        win = 7 * self.DAY
+        for bar, now in (({"used": 5, "window": win, "resets": win}, 0.01 * win),
+                         ({"used": 5, "window": None, "resets": win}, win / 2),
+                         ({"used": 5, "window": win, "resets": None}, win / 2),
+                         ({"used": 5, "window": win, "resets": win}, win + 100)):
+            with self.subTest(bar=bar):
+                fetch.project(bar, now)
+                self.assertIsNone(bar["projected"])
+                self.assertIsNone(bar["runs_out"])
+
+    def test_nothing_used_keeps_everything(self):
+        bar = {"used": 0, "window": 100, "resets": 100}
+        fetch.project(bar, 50)
+        self.assertEqual(bar["projected"], 100.0)
+
+
+def machine(name, accounts=(), peers=(), me=None):
+    return {"self": {"id": me or f"id-{name}", "name": name}, "peers": list(peers), "accounts": list(accounts)}
+
+
+def acct(who, kind="claude", bars=True):
+    return {"kind": kind, "who": who, "label": kind, "bars": [{"name": "7d"}] if bars else [], "error": None}
+
+
+class FleetTests(unittest.TestCase):
+    """collect() with the topology and every machine's answer faked."""
+
+    def run_fleet(self, top, local, remotes):
+        def attempt(name, via=None):
+            r = remotes[name]
+            return (None, r) if isinstance(r, str) else (r, None)
+        with patch.object(fetch, "topology", return_value=top), patch.object(fetch, "read_accounts", return_value=local), \
+                patch.object(fetch, "attempt", side_effect=attempt) as att:
+            return fetch.collect(), att
+
+    def top(self, *peers):
+        return {"self": {"id": "id-here", "name": "core-name"}, "peers": [{"id": f"id-{p}", "name": p} for p in peers]}
+
+    def test_every_machine_shows_up_and_peers_name_this_one(self):
+        data, _ = self.run_fleet(
+            self.top("a", "b"), [acct("l")],
+            {"a": machine("a", [acct("x")], peers=[{"id": "id-here", "name": "laptop"}]), "b": machine("b", [acct("y")])})
+        self.assertEqual([m["name"] for m in data["machines"]], ["laptop", "a", "b"])
+        self.assertEqual({(a["machine"], a["who"]) for a in data["accounts"]}, {("laptop", "l"), ("a", "x"), ("b", "y")})
+
+    def test_unnamed_by_peers_falls_back_to_core_name(self):
+        data, _ = self.run_fleet(self.top("a"), [], {"a": machine("a")})
+        self.assertEqual(data["machines"][0]["name"], "core-name")
+
+    def test_same_login_on_two_machines_is_one_account_with_also(self):
+        data, _ = self.run_fleet(self.top("a"), [acct("same")], {"a": machine("a", [acct("same")])})
+        self.assertEqual(len(data["accounts"]), 1)
+        self.assertEqual(data["accounts"][0]["also"], ["a"])
+
+    def test_offline_machine_is_an_error_not_a_failure(self):
+        data, _ = self.run_fleet(self.top("a", "b"), [acct("l")], {"a": "offline", "b": machine("b", [acct("y")])})
+        errors = {m["name"]: m["error"] for m in data["machines"]}
+        self.assertEqual(errors["a"], "offline")
+        self.assertIsNone(errors["b"])
+        self.assertEqual(len(data["accounts"]), 2)
+
+    def test_machine_without_python_has_no_accounts_and_no_error(self):
+        data, _ = self.run_fleet(self.top("a"), [], {"a": None})
+        self.assertEqual(data["machines"][1], {"id": "id-a", "name": "a", "error": None})
+
+    def test_relays_through_a_peer_to_a_machine_only_it_knows(self):
+        remotes = {"a": machine("a", peers=[{"id": "id-far", "name": "far"}]), "far": machine("far", [acct("f")])}
+        data, att = self.run_fleet(self.top("a"), [], remotes)
+        att.assert_any_call("far", "a")
+        self.assertEqual([a["machine"] for a in data["accounts"]], ["far"])
+
+
+class RemoteTests(unittest.TestCase):
+    def test_remote_runs_through_hc_exec_with_the_source_on_stdin(self):
+        out = json.dumps(machine("a"))
+        with patch.object(fetch.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, out, "")) as run, \
+                patch.object(fetch, "hc_bin", return_value="/bin/hc"):
+            fetch.remote("a")
         args, kwargs = run.call_args
-        self.assertEqual(args[0][:6], ['hc', 'exec', '-i', '--on', 'work', '--'])
-        payload = json.loads(kwargs['input'])
-        self.assertNotIn('on', payload['account'])
-        self.assertEqual(payload['account']['dir'], '~/.claude-sub')
+        self.assertEqual(args[0][:6], ["/bin/hc", "exec", "-i", "--on", "a", "--"])
+        self.assertIn("def read_machine", kwargs["input"])
 
-    def test_offline_host_does_not_fall_back_to_local_login(self):
-        for kind in ('claude', 'codex'):
-            with self.subTest(kind=kind), patch.object(fetch, 'remote', side_effect=RuntimeError('offline')), patch.object(fetch, kind, side_effect=AssertionError('local login read')):
-                data = fetch.read({'kind': kind, 'on': 'work'})
-                self.assertEqual(data['error'], 'offline')
-                self.assertEqual(data['bars'], [])
+    def test_relay_nests_hc_exec(self):
+        with patch.object(fetch.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "{}", "")) as run, \
+                patch.object(fetch, "hc_bin", return_value="/bin/hc"):
+            fetch.remote("far", via="a")
+        self.assertEqual(run.call_args[0][0][:12],
+                         ["/bin/hc", "exec", "-i", "--on", "a", "--", "hc", "exec", "-i", "--on", "far", "--"])
 
-    def test_cache_identity_distinguishes_machine_and_login(self):
-        with patch.object(fetch, 'remote', return_value={'bars': [], 'error': None}):
-            ids = [fetch.read({'label': 'Claude', 'kind': 'claude', 'on': machine, 'dir': directory})['id']
-                   for machine in ('personal', 'work') for directory in ('~/.claude', '~/.claude-sub')]
-        self.assertEqual(len(set(ids)), 4)
+    def test_missing_python_is_not_an_error(self):
+        with patch.object(fetch.subprocess, "run", return_value=subprocess.CompletedProcess([], 127, "", "not found")):
+            self.assertIsNone(fetch.remote("a"))
 
-    def test_remote_reader_runs_without_installed_mod(self):
-        # Exercise the actual stdin transport and exec namespace in a fresh Python process.
-        # An unknown provider returns a per-account error without accessing a credential store.
-        run_process = subprocess.run
-        def local_transport(argv, **kwargs):
-            return run_process(argv[6:], **kwargs)
-        with patch.object(fetch.subprocess, 'run', side_effect=local_transport):
-            data = fetch.remote({'kind': 'unknown', 'on': 'remote'})
-        self.assertEqual(data['bars'], [])
-        self.assertIn('unknown', data['error'])
+    def test_other_failures_raise_with_the_last_stderr_line(self):
+        with patch.object(fetch.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "x\nhost down")):
+            with self.assertRaisesRegex(RuntimeError, "host down"):
+                fetch.remote("a")
+
+    def test_reader_runs_in_a_fresh_python_without_the_mod_installed(self):
+        # The actual stdin transport and exec namespace, minus hc.
+        home = Home(self)
+        r = subprocess.run([fetch.sys.executable, "-c", fetch.RUNNER], input=Path(fetch.__file__).read_text(),
+                           capture_output=True, text=True, env={"PATH": "/usr/bin:/bin", "HOME": str(home.path)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["accounts"], [])
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     unittest.main()

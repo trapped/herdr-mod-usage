@@ -3,8 +3,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { exec, theme, props, appHome, layout, run } from "herdr";
 
 // Remaining quota for each subscription, one bar per rate-limit window.
-// Accounts come from usage.json in the app's home (see usage.example.json). fetch.py does the
-// reading. sync.py puts the block (layout.json) into a layout derived from Herdr's current
+// Accounts are discovered on every machine of the herdr-core fleet by fetch.py; nothing is configured. sync.py puts the block (layout.json) into a layout derived from Herdr's current
 // `main`: layouts/main-mods.json.
 
 const REFRESH_MS = 5 * 60 * 1000;
@@ -32,6 +31,15 @@ function until(resets) {
   return `resets in ${mins}m`;
 }
 
+// "40m", "14h", "3d": how long until the window resets.
+function compact(resets) {
+  const mins = Math.round((resets - Date.now() / 1000) / 60);
+  if (mins <= 0) return "↺";
+  if (mins >= 2880) return `${Math.round(mins / 1440)}d`;
+  if (mins >= 120) return `${Math.round(mins / 60)}h`;
+  return `${mins}m`;
+}
+
 export default class Usage extends View {
   init(_props, cx) {
     try { this.data = JSON.parse(localStorage.getItem("usage") ?? "null"); } catch { this.data = null; }
@@ -51,12 +59,21 @@ export default class Usage extends View {
     this.busy = true;
     cx.spawn(async (cx) => {
       try {
-        const r = await exec("python3", [`${appHome()}/mods/usage/fetch.py`, `${appHome()}/usage.json`], { timeout: 60000 });
+        const r = await exec("python3", [`${appHome()}/mods/usage/fetch.py`], { timeout: 120000 });
         const data = JSON.parse(r.stdout);
         // A failed read keeps the last good bars, marked stale, rather than blanking the row.
+        const old = this.data?.accounts ?? [];
         for (const a of data.accounts) {
-          const old = this.data?.accounts?.find((o) => o.id === a.id);
-          if (a.error && old?.bars?.length) { a.bars = old.bars; a.at = old.at ?? this.data.at; } else a.at = data.at;
+          const prev = old.find((o) => o.id === a.id);
+          if (a.error && prev?.bars?.length) { a.bars = prev.bars; a.at = prev.at ?? this.data.at; } else a.at = data.at;
+        }
+        // An unreachable machine keeps its accounts too, stale, unless another machine now reports them.
+        for (const m of data.machines ?? []) {
+          if (!m.error) continue;
+          for (const prev of old) {
+            if (prev.mid === m.id && prev.bars?.length && !data.accounts.some((a) => a.id === prev.id))
+              data.accounts.push({ ...prev, error: m.error, at: prev.at ?? this.data.at });
+          }
         }
         this.data = data;
         localStorage.setItem("usage", JSON.stringify(data));
@@ -72,23 +89,16 @@ export default class Usage extends View {
     const t = theme();
     const collapsed = (find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
     const rows = [];
-    const groups = new Map();
     for (const a of this.data?.accounts ?? []) {
-      const machine = a.machine ?? "local";
-      if (!groups.has(machine)) groups.set(machine, []);
-      groups.get(machine).push(a);
-    }
-    for (const [machine, accounts] of groups) {
-      rows.push({ heading: machine });
-      for (const a of accounts) {
-        if (!a.bars.length) rows.push({ label: a.label, error: a.error ?? "no data" });
-        a.bars.forEach((b, i) => rows.push({ label: i === 0 ? a.label : "", account: a.label, color: a.color ?? BRAND[a.kind], stale: Boolean(a.error), error: a.error, ...b }));
-      }
+      const where = [a.machine, ...(a.also ?? [])].filter(Boolean).join(", ");
+      rows.push({ heading: a.label, where });
+      if (!a.bars.length) rows.push({ error: a.error ?? "no data" });
+      for (const b of a.bars) rows.push({ account: a.label, where, color: a.color ?? BRAND[a.kind], stale: Boolean(a.error), error: a.error, ...b });
     }
 
     // The block is as tall as its rows: ask the layout to follow when the count changes.
     const id = props()?.block;
-    const gaps = rows.filter((r, i) => i > 0 && r.label).length;
+    const gaps = rows.filter((r, i) => i > 0 && r.heading !== undefined).length;
     const want = Math.max(1, rows.length) * ROW + gaps * GAP + PAD * 2 + 1;
     if (id && rows.length && find(layout(), id)?.size?.px !== want) run("layout.resize", { id, px: want });
 
@@ -96,21 +106,38 @@ export default class Usage extends View {
     if (!rows.length) return root.justify_center().text_color(t.dim).child(collapsed ? "" : (this.data ? "No accounts configured" : "Reading quota…"));
 
     return root.children(rows.map((r, i) => {
-      if (r.heading) return div().h(ROW).flex_none().text_size(10).text_color(t.dim).child(collapsed ? "" : r.heading);
-      const left = r.error && r.used === undefined ? null : Math.max(0, Math.min(100, 100 - r.used));
-      const color = left === null || r.stale ? t.dim : left < 10 ? t.blocked : (r.color ?? t.accent);
-      const tip = left === null ? `${r.label}: ${r.error}`
-        : `${r.account} ${r.name}: ${Math.round(left)}% left${r.resets ? `, ${until(r.resets)}` : ""}${r.stale ? ` (stale: ${r.error})` : ""}`;
+      const gap = (el) => el.when(i > 0 && r.heading !== undefined, (e) => e.mt(GAP));
+      if (r.heading !== undefined) {
+        if (collapsed) return gap(div().h(ROW).flex_none());
+        return gap(h_flex().h(ROW).flex_none().gap(8).items_center()
+          .child(div().flex_1().truncate().text_color(t.muted).child(r.heading))
+          .child(div().flex_none().truncate().text_size(10).text_color(t.dim).child(r.where)));
+      }
+      if (r.used === undefined) return div().h(ROW).flex_none().truncate().text_color(t.dim).child(collapsed ? "" : r.error);
+
+      const left = Math.max(0, Math.min(100, 100 - r.used));
+      const passed = r.resets && r.resets * 1000 < Date.now(); // stale bar whose window has rolled over
+      const proj = r.projected === null || r.projected === undefined || passed ? null : Math.min(left, r.projected);
+      const color = r.stale ? t.dim : left < 10 ? t.blocked : (r.color ?? t.accent);
+      const projColor = proj !== null && proj < 10 ? t.blocked : t.muted;
+      const reset = r.resets ? compact(r.resets) : "";
+      const tip = `${r.account} ${r.name}: ${Math.round(left)}% left${r.resets ? `, ${until(r.resets)}` : ""}`
+        + (proj === null ? "" : r.runs_out ? `; at this pace it runs out in ${until(r.runs_out).replace("resets in ", "")}` : `; at this pace ${Math.round(proj)}% left at reset`)
+        + (r.stale ? ` (stale: ${r.error})` : "") + (r.where ? ` · ${r.where}` : "");
+      // Solid: what stays after the projected burn. Faded: what the pace says is spent before reset.
+      const keep = proj ?? left;
       const bar = h_flex().flex_1().h(4).rounded(2).overflow_hidden().bg(t.border)
-        .when(left !== null && left > 0, (el) => el.child(div().h_full().flex_basis(0).flex_grow(left).bg(color)))
-        .when(left !== null && left < 100, (el) => el.child(div().h_full().flex_basis(0).flex_grow(100 - left)));
-      const row = h_flex().id(`u-${i}`).h(ROW).flex_none().gap(8).items_center().tooltip(tip).when(i > 0 && Boolean(r.label), (el) => el.mt(GAP));
+        .when(keep > 0, (el) => el.child(div().h_full().flex_basis(0).flex_grow(keep).bg(color)))
+        .when(left > keep, (el) => el.child(div().h_full().flex_basis(0).flex_grow(left - keep).bg(color).opacity(0.35)))
+        .when(left < 100, (el) => el.child(div().h_full().flex_basis(0).flex_grow(100 - left)));
+      const row = h_flex().id(`u-${i}`).h(ROW).flex_none().gap(6).items_center().tooltip(tip);
       if (collapsed) return row.child(bar);
       return row
-        .child(div().w(76).flex_none().truncate().text_color(t.muted).child(r.label))
-        .child(div().w(34).flex_none().truncate().text_color(t.dim).child(r.name ?? ""))
-        .child(left === null ? div().flex_1().truncate().text_color(t.dim).child(r.error) : bar)
-        .when(left !== null, (el) => el.child(div().w(30).flex_none().flex().justify_end().text_color(r.stale ? t.dim : t.muted).child(`${Math.round(left)}%`)));
+        .child(div().w(30).flex_none().truncate().text_color(t.dim).child(r.name ?? ""))
+        .child(bar)
+        .child(div().w(30).flex_none().flex().justify_end().text_color(r.stale ? t.dim : t.muted).child(`${Math.round(left)}%`))
+        .child(div().w(24).flex_none().flex().justify_end().text_color(t.dim).child(reset))
+        .child(div().w(38).flex_none().flex().justify_end().text_color(r.stale ? t.dim : projColor).child(proj === null ? "" : `→${Math.round(r.runs_out ? 0 : proj)}%`));
     }));
   }
 }

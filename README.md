@@ -2,38 +2,48 @@
 
 A small panel for the [Herdr](https://herdr.dev) desktop app that shows how much quota is left on
 your Claude and Codex subscriptions: one bar per rate-limit window (5-hour, 7-day, per-model),
-in each agent's colour. It sits in the sidebar, above the footer.
+in each agent's colour, with when it resets and how much you will likely have left by then. It sits in the sidebar, above the footer.
 
-Both quota sources are undocumented and may change. macOS only (it reads the keychain).
+Both quota sources are undocumented and may change. The panel runs on macOS; other machines in the
+fleet can be macOS or Linux. Needs herdr-core (`hc`) for the multi-machine view.
 
 ## Install
 
 ```sh
 git clone https://github.com/trapped/herdr-mod-usage ~/.config/herdr-app/mods/usage
-cp ~/.config/herdr-app/mods/usage/usage.example.json ~/.config/herdr-app/usage.json   # then edit it
 python3 ~/.config/herdr-app/mods/usage/sync.py
 herdr-app do layout.switch '{"name":"main-mods"}'
 ```
 
 The folder must be called `usage`.
 
-## Accounts
+## Discovery
 
-`~/.config/herdr-app/usage.json` lists the accounts. Without it, the panel shows one Claude
-account from `$CLAUDE_CONFIG_DIR` or `~/.claude`.
+Nothing to configure. The panel shows every subscription on every machine, and every machine shows
+the same list.
 
-| Field | Meaning |
-|---|---|
-| `label` | the name on the row |
-| `kind` | `claude` or `codex` |
-| `dir` | Claude only: the config dir of that login (`CLAUDE_CONFIG_DIR`) |
-| `home` | Codex only: the `CODEX_HOME` of that login |
-| `on` | either provider: a herdr-core machine (`hc machine ls`) to read it on |
-| `machine` | display name for the small grey machine heading (defaults to `on` or `local`) |
-| `color` | optional bar colour; the default is the agent's brand colour |
+- **On each machine** it looks for Claude logins in `~/.claude`, `~/.claude-*` and `$CLAUDE_CONFIG_DIR`,
+  and for Codex ChatGPT logins in `~/.codex`, `~/.codex-*` and `$CODEX_HOME`. Directories with no
+  OAuth login (and Codex API-key logins, which cannot report limits) are skipped.
+- **Across machines** it asks `hc machine ls` for the herdr-core peers and reads each one through
+  `hc exec -i`. A peer's peers that this machine does not know are reached through it (one hop), so a
+  machine need not be paired with all the others.
+- **The same login on two machines** is shown once, on the first machine, with the others listed
+  after it in grey. Logins are matched by a hash of the account id; the id itself never leaves the machine.
+- **Labels** come from the plan: `Claude Max 20x`, `Claude Ent`, `Codex Plus`. Two logins of one plan on
+  one machine get their directory appended.
 
-Accounts are grouped by machine. The panel refreshes every 5 minutes. A bar turns red below 10% left and grey when its last read
-failed (it keeps the last good value). Hover a row for the reset time.
+Each account has a heading (label left, machine right) and one bar per rate-limit window: name, bar,
+percent left, time until reset (`3d`), and the projected percent left at reset (`→23%`).
+
+The projection extrapolates the average pace of the current window: `used / elapsed * window`. It
+shows nothing in the first 5% of a window, and `→0%` in red when the quota would run out before the
+reset (the tooltip says when). On the bar the solid part is what stays after that burn and the faded
+part is what the pace spends before reset.
+
+The panel refreshes every 5 minutes. A bar turns red below 10% left and grey when its last read
+failed (it keeps the last good value); an unreachable machine keeps its last accounts in grey.
+Hover a row for the details.
 
 ## The layout
 
@@ -74,12 +84,10 @@ be null): `usedPercent`, `windowDurationMins`, `resetsAt` (unix seconds).
 - It needs a ChatGPT login. With an API key it fails with "chatgpt authentication required to
   read rate limits".
 - One login per `CODEX_HOME`.
-With `on`, either provider is read on that machine through `hc exec -i --on <machine>`.
-The reader source and account configuration travel through stdin; the remote machine needs
-Python 3 and the provider's normal login, but does not need an installed copy of the mod.
-Tokens stay on the machine that owns the login. An offline host produces an error for its
-accounts without falling back to a different local login. Cached bars match the machine,
-provider, login directory and label, so equal labels on different hosts cannot share stale data.
+A peer is read by sending it `fetch.py` on stdin (`hc exec -i --on <machine> -- python3 -c ...`):
+it needs Python 3.9+ and the providers' normal logins, but not an installed copy of the mod. Tokens
+stay on the machine that owns the login; only quota data comes back. A peer without Python is skipped,
+an unreachable one is shown as stale. On Linux a Claude login is read from `<dir>/.credentials.json`.
 Requires a herdr-core version with `hc exec -i` support.
 
 ## Files
@@ -87,7 +95,6 @@ Requires a herdr-core version with `hc exec -i` support.
 | File | What it does |
 |---|---|
 | `main.js` | the panel |
-| `fetch.py` | reads every account and prints JSON |
+| `fetch.py` | finds every account on the fleet, reads them and prints JSON |
 | `layout.json` | where the panel goes in the window |
 | `sync.py` | builds `layouts/main-mods.json` |
-| `usage.example.json` | an example `usage.json` |
