@@ -85,7 +85,7 @@ def project(bar, now):
     if elapsed < 0.05 * win or elapsed > win:  # too early to extrapolate, or the window already rolled over
         return bar
     rate = used / elapsed
-    bar["projected"] = round(max(0.0, 100 - rate * win), 1)
+    bar["projected"] = round(100 - rate * win, 1)
     if rate > 0 and start + 100 / rate < resets:
         bar["runs_out"] = int(start + 100 / rate)
     return bar

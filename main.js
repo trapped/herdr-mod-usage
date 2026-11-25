@@ -44,7 +44,8 @@ function projectedPercent(left, projected) {
   const wholeLeft = Math.round(left);
   const wholeProjected = Math.round(projected);
   const tenthProjected = Math.round(projected * 10) / 10;
-  if (wholeProjected === wholeLeft && tenthProjected < Math.min(left, wholeLeft)) {
+  if ((wholeProjected === 0 && tenthProjected < 0) ||
+      (wholeProjected === wholeLeft && tenthProjected < Math.min(left, wholeLeft))) {
     return `${tenthProjected}%`;
   }
   return `${wholeProjected}%`;
@@ -125,22 +126,24 @@ export default class Usage extends View {
       }
       if (r.used === undefined) return div().h(ROW).flex_none().truncate().text_color(t.dim).child(collapsed ? "" : r.error);
 
-      const left = Math.max(0, Math.min(100, 100 - r.used));
+      const left = Math.min(100, 100 - r.used);
       const passed = r.resets && r.resets * 1000 < Date.now(); // stale bar whose window has rolled over
       const proj = r.projected === null || r.projected === undefined || passed ? null : Math.min(left, r.projected);
-      const forecast = proj === null ? "" : projectedPercent(left, r.runs_out ? 0 : proj);
+      const forecast = proj === null ? "" : projectedPercent(left, proj);
       const color = r.stale ? t.dim : left < 10 ? t.blocked : (r.color ?? t.accent);
       const projColor = proj !== null && proj < 10 ? t.blocked : t.muted;
       const reset = r.resets ? compact(r.resets) : "";
       const tip = `${r.account} ${r.name}: ${Math.round(left)}% left${r.resets ? `, ${until(r.resets)}` : ""}`
-        + (proj === null ? "" : r.runs_out ? `; at this pace it runs out in ${until(r.runs_out).replace("resets in ", "")}` : `; at this pace ${forecast} left at reset`)
+        + (forecast ? `; at this pace ${forecast} left at reset` : "")
+        + (forecast && r.runs_out > Date.now() / 1000 ? ` (runs out in ${compact(r.runs_out)})` : "")
         + (r.stale ? ` (stale: ${r.error})` : "") + (r.where ? ` · ${r.where}` : "");
       // Solid: what stays after the projected burn. Faded: what the pace says is spent before reset.
-      const keep = proj ?? left;
+      const available = Math.max(0, left);
+      const keep = Math.max(0, proj ?? left);
       const bar = h_flex().flex_1().h(4).rounded(2).overflow_hidden().bg(t.border)
         .when(keep > 0, (el) => el.child(div().h_full().flex_basis(0).flex_grow(keep).bg(color)))
-        .when(left > keep, (el) => el.child(div().h_full().flex_basis(0).flex_grow(left - keep).bg(color).opacity(0.35)))
-        .when(left < 100, (el) => el.child(div().h_full().flex_basis(0).flex_grow(100 - left)));
+        .when(available > keep, (el) => el.child(div().h_full().flex_basis(0).flex_grow(available - keep).bg(color).opacity(0.35)))
+        .when(available < 100, (el) => el.child(div().h_full().flex_basis(0).flex_grow(100 - available)));
       const row = h_flex().id(`u-${i}`).h(ROW).flex_none().gap(6).items_center().tooltip(tip);
       if (collapsed) return row.child(bar);
       return row

@@ -114,7 +114,7 @@ class ProjectionTests(unittest.TestCase):
         win = 7 * self.DAY
         bar = {"used": 60, "window": win, "resets": win}
         fetch.project(bar, 3 * self.DAY)  # 60% in 3 days: empty on day 5
-        self.assertEqual(bar["projected"], 0.0)
+        self.assertEqual(bar["projected"], -40.0)
         self.assertEqual(bar["runs_out"], 5 * self.DAY)
 
     def test_too_early_unknown_or_rolled_over_has_no_projection(self):

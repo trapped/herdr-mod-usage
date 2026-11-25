@@ -37,9 +37,10 @@ Each account has a heading (label left, machine right) and one bar per rate-limi
 percent left, time until reset (`3d`), and the projected percent left at reset (`→23%`).
 
 The projection extrapolates the average pace of the current window: `used / elapsed * window`. It
-shows nothing in the first 5% of a window, and `→0%` in red when the quota would run out before the
-reset (the tooltip says when). On the bar the solid part is what stays after that burn and the faded
-part is what the pace spends before reset.
+shows nothing in the first 5% of a window. A red forecast such as `→-40%` means the current
+pace would exceed the quota by 40% at reset. The tooltip also shows when the quota is expected
+to run out. On the bar the solid part is what stays after that burn and the faded part is what
+the pace spends before reset.
 
 The panel refreshes every 5 minutes. A bar turns red below 10% left and grey when its last read
 failed (it keeps the last good value); an unreachable machine keeps its last accounts in grey.
