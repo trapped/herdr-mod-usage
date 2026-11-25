@@ -40,6 +40,16 @@ function compact(resets) {
   return `${mins}m`;
 }
 
+function projectedPercent(left, projected) {
+  const wholeLeft = Math.round(left);
+  const wholeProjected = Math.round(projected);
+  const tenthProjected = Math.round(projected * 10) / 10;
+  if (wholeProjected === wholeLeft && tenthProjected < Math.min(left, wholeLeft)) {
+    return `${tenthProjected}%`;
+  }
+  return `${wholeProjected}%`;
+}
+
 export default class Usage extends View {
   init(_props, cx) {
     try { this.data = JSON.parse(localStorage.getItem("usage") ?? "null"); } catch { this.data = null; }
@@ -118,11 +128,12 @@ export default class Usage extends View {
       const left = Math.max(0, Math.min(100, 100 - r.used));
       const passed = r.resets && r.resets * 1000 < Date.now(); // stale bar whose window has rolled over
       const proj = r.projected === null || r.projected === undefined || passed ? null : Math.min(left, r.projected);
+      const forecast = proj === null ? "" : projectedPercent(left, r.runs_out ? 0 : proj);
       const color = r.stale ? t.dim : left < 10 ? t.blocked : (r.color ?? t.accent);
       const projColor = proj !== null && proj < 10 ? t.blocked : t.muted;
       const reset = r.resets ? compact(r.resets) : "";
       const tip = `${r.account} ${r.name}: ${Math.round(left)}% left${r.resets ? `, ${until(r.resets)}` : ""}`
-        + (proj === null ? "" : r.runs_out ? `; at this pace it runs out in ${until(r.runs_out).replace("resets in ", "")}` : `; at this pace ${Math.round(proj)}% left at reset`)
+        + (proj === null ? "" : r.runs_out ? `; at this pace it runs out in ${until(r.runs_out).replace("resets in ", "")}` : `; at this pace ${forecast} left at reset`)
         + (r.stale ? ` (stale: ${r.error})` : "") + (r.where ? ` · ${r.where}` : "");
       // Solid: what stays after the projected burn. Faded: what the pace says is spent before reset.
       const keep = proj ?? left;
@@ -137,7 +148,7 @@ export default class Usage extends View {
         .child(bar)
         .child(div().w(30).flex_none().flex().justify_end().text_color(r.stale ? t.dim : t.muted).child(`${Math.round(left)}%`))
         .child(div().w(24).flex_none().flex().justify_end().text_color(t.dim).child(reset))
-        .child(div().w(38).flex_none().flex().justify_end().text_color(r.stale ? t.dim : projColor).child(proj === null ? "" : `→${Math.round(r.runs_out ? 0 : proj)}%`));
+        .child(div().w(48).flex_none().flex().justify_end().text_color(r.stale ? t.dim : projColor).child(forecast ? `→${forecast}` : ""));
     }));
   }
 }
