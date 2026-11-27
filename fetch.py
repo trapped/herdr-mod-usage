@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Print remaining-quota data for every Claude and Codex subscription in the herdr-core fleet as JSON.
+"""Print remaining-quota data for Claude, Codex and Antigravity in the herdr-core fleet as JSON.
 
 Usage: fetch.py
 
-Nothing to configure. Each machine is searched for logins (Claude: ~/.claude and ~/.claude-*,
-$CLAUDE_CONFIG_DIR; Codex: ~/.codex, ~/.codex-*, $CODEX_HOME). Every herdr-core peer (`hc machine ls`),
+Each machine is searched for Claude, Codex and Antigravity logins. Every herdr-core peer (`hc machine ls`),
 and the peers they know that this machine does not, is read through `hc exec -i` with this same file.
 Tokens stay on the machine that owns the login; only quota data comes back.
 
@@ -13,15 +12,18 @@ Output: {"at": <unix>,
          "accounts": [{"id", "label", "kind", "machine", "mid", "also", "bars", "error"}]}
 A bar is {"name", "used", "resets", "window", "projected", "runs_out"}: `projected` is the percent left at
 reset if the pace so far in this window continues, `runs_out` when it would hit zero first.
+Rows with an absolute amount carry `value` in place of `used` and may carry `expires`.
 How each source works: README.md.
 """
 import base64
 import collections
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -29,7 +31,8 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 HOME = Path.home()
 EXTRA_PATH = ":".join(["/opt/homebrew/bin", "/usr/local/bin", str(HOME / ".local/bin")])
@@ -62,6 +65,26 @@ RUNNER = ("import json,sys; ns={'__name__':'remote_usage'}; exec(sys.stdin.read(
 
 WEEK = 7 * 86400
 SESSION = 5 * 3600
+
+
+def calendar_month(now, zone=timezone.utc):
+    start = datetime.fromtimestamp(now, zone).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    end = start.replace(year=start.year + (start.month == 12), month=start.month % 12 + 1)
+    return end.timestamp(), end.timestamp() - start.timestamp()
+
+
+def timestamp(value):
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+        return parsed.replace(tzinfo=parsed.tzinfo or timezone.utc).timestamp()
+    except (ValueError, OverflowError):
+        return None
+
+
+def number(value):
+    return type(value) in (int, float) and math.isfinite(value)
 
 
 def window(minutes):
@@ -183,6 +206,41 @@ def codex_label(plan):
     return f"Codex {plan}".strip()
 
 
+def agy_login():
+    binary = shutil.which("agy", path=os.environ.get("PATH", "") + ":" + EXTRA_PATH)
+    if not binary:
+        return None
+    app_home = Path(os.getenv("HERDR_APP_HOME") or HOME / ".config/herdr-app")
+    try:
+        settings = json.loads((app_home / "usage-agy.json").read_text())
+    except (OSError, ValueError, AttributeError):
+        settings = {}
+    if not isinstance(settings, dict):
+        settings = {}
+    project = settings.get("adc_project")
+    if project:
+        gcloud_home = Path(os.getenv("CLOUDSDK_CONFIG") or HOME / ".config/gcloud")
+        credential = Path(os.getenv("GOOGLE_APPLICATION_CREDENTIALS") or gcloud_home / "application_default_credentials.json")
+        try:
+            quota_project = json.loads(credential.read_text()).get("quota_project_id")
+        except (OSError, ValueError, AttributeError):
+            return None
+        if quota_project and quota_project != project:
+            return None  # agy gives the ADC file precedence over the environment
+        return {"kind": "agy", "label": "Antigravity Vertex", "who": short(project),
+                "_binary": binary, "_agy": settings}
+
+    if sys.platform != "darwin" or not (HOME / ".gemini/antigravity-cli/settings.json").is_file():
+        return None
+    # Test for the existing keychain record without asking for its password.
+    login = subprocess.run(["security", "find-generic-password", "-s", "gemini", "-a", "antigravity"],
+                           capture_output=True, timeout=5)
+    if login.returncode == 0:
+        return {"kind": "agy", "label": "Antigravity", "who": short(platform.node()),
+                "_binary": binary, "_agy": {}}
+    return None
+
+
 def discover():
     """Every account that can report quota on this machine."""
     accounts = []
@@ -197,6 +255,12 @@ def discover():
         if login:
             ident = login[0] or f"{platform.node()}:{path}"
             accounts.append({"kind": "codex", "label": codex_label(login[1]), "home": path, "who": short(ident)})
+    try:
+        agy = agy_login()
+        if agy:
+            accounts.append(agy)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
     seen = collections.Counter(a["label"] for a in accounts)
     for a in accounts:
         if seen[a["label"]] > 1:  # two logins of one plan on one machine: tell them apart by directory
@@ -218,25 +282,24 @@ def claude(acct):
     except urllib.error.HTTPError as e:
         raise RuntimeError("login expired" if e.code == 401 else f"http {e.code}")
 
-    def ts(iso):
-        return datetime.fromisoformat(iso).timestamp() if iso else None
-
     bars = []
     # `limits` is the newer shape and the only place model-scoped weekly limits appear.
     for lim in data.get("limits") or []:
         model = ((lim.get("scope") or {}).get("model") or {}).get("display_name")
         name = {"session": "5h", "weekly_all": "7d"}.get(lim.get("kind")) or model
         if name and lim.get("percent") is not None:
-            bars.append({"name": name, "used": lim["percent"], "resets": ts(lim.get("resets_at")),
+            bars.append({"name": name, "used": lim["percent"], "resets": timestamp(lim.get("resets_at")),
                          "window": SESSION if lim.get("kind") == "session" else WEEK})
     if not bars:
         for key, name, win in (("five_hour", "5h", SESSION), ("seven_day", "7d", WEEK)):
             w = data.get(key)
             if w and w.get("utilization") is not None:
-                bars.append({"name": name, "used": w["utilization"], "resets": ts(w.get("resets_at")), "window": win})
+                bars.append({"name": name, "used": w["utilization"], "resets": timestamp(w.get("resets_at")), "window": win})
     extra = data.get("extra_usage")
     if not bars and extra and extra.get("utilization") is not None:
-        bars.append({"name": "mo", "used": extra["utilization"], "resets": None, "window": None})
+        resets, duration = calendar_month(time.time())
+        bars.append({"name": "mo", "used": extra["utilization"],
+                     "resets": timestamp(extra.get("resets_at")) or resets, "window": duration})
     return bars
 
 
@@ -259,12 +322,100 @@ def codex(acct):
     return bars
 
 
+def agy_report(binary, name, env):
+    command = [binary, "--print", f"/{name}", "--mode", "plan", "--output-format", "json", "--print-timeout", "10s"]
+    run = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env,
+                         cwd=HOME, timeout=14)
+    try:
+        msg = json.loads(run.stdout)
+    except ValueError:
+        raise RuntimeError(f"agy /{name} did not return JSON") from None
+    if name == "credits" and msg.get("num_turns") == 0 and "no credits info found" in (msg.get("error") or ""):
+        return {}
+    report = msg.get("command") or {}
+    if run.returncode or msg.get("status") != "SUCCESS" or msg.get("num_turns") != 0 or report.get("name") != name:
+        raise RuntimeError(f"agy /{name} failed")
+    return report.get("data") or {}
+
+
+def display_text(value, fallback):
+    return ("".join(char for char in value if char.isprintable()).strip()[:80]
+            if isinstance(value, str) else "") or fallback
+
+
+def agy_quota(report, now):
+    bars = []
+    for group in report.get("groups") or []:
+        title = display_text(group.get("name"), "Model quota")
+        for bucket in group.get("buckets") or []:
+            left = bucket.get("remaining_fraction")
+            amount = bucket.get("remaining_amount")
+            if bucket.get("disabled") or not (number(left) and 0 <= left <= 1 or number(amount) and amount >= 0):
+                continue
+            period = bucket.get("window")
+            short_period, duration = {"5h": ("5h", SESSION), "weekly": ("7d", WEEK)}.get(period, ("", None))
+            key = bucket.get("id") or ""
+            prefix = next((label for stem, label in (("gemini-argon-", "A"), ("gemini-", "G"), ("3p-", "3P"))
+                           if key.startswith(stem)), title)
+            resets = timestamp(bucket.get("reset_time"))
+            if resets is None and number(bucket.get("reset_in_seconds")):
+                resets = now + bucket["reset_in_seconds"]
+            name = display_text(bucket.get("name"), short_period or "Quota")
+            bar = {"name": f"{prefix} {short_period}".strip(), "title": f"{title} · {name}",
+                   "resets": resets, "window": duration}
+            if number(left) and 0 <= left <= 1:
+                bar["used"] = (1 - left) * 100
+            else:
+                bar["value"] = f"{amount:g} left"
+            bars.append(bar)
+    return bars
+
+
+def agy_credits(report):
+    balance = report.get("remaining_credits")
+    if not number(balance) or balance < 0:
+        return []
+    return [{"name": "AI", "title": "AI credits", "value": f"{balance:g} credits",
+             "expires": timestamp(report.get("expires_at") or report.get("expiration_time") or report.get("expiration_date")),
+             "resets": timestamp(report.get("reset_time"))}]
+
+
+def agy(acct):
+    binary, settings = acct["_binary"], acct["_agy"]
+    version = subprocess.run([binary, "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+    match = re.search(r"\b(\d+)\.(\d+)\.(\d+)\b", version.stdout)
+    if version.returncode or not match or tuple(map(int, match.groups())) < (1, 1, 11):
+        raise RuntimeError("Update agy for quota reporting")
+    env = dict(os.environ)
+    for key in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        env.pop(key, None)
+    if settings.get("adc_project"):
+        env.update(AGY_ADC_AUTH="true", GOOGLE_CLOUD_QUOTA_PROJECT=settings["adc_project"],
+                   GOOGLE_CLOUD_LOCATION=settings.get("location", "global"))
+    else:
+        env.pop("AGY_ADC_AUTH", None)
+
+    now = time.time()
+    bars = agy_quota(agy_report(binary, "usage", env), now)
+    bars.extend(agy_credits(agy_report(binary, "credits", env)))
+    cap = settings.get("monthly_cap") or {}
+    if number(cap.get("amount")) and cap["amount"] >= 0:
+        resets, _ = calendar_month(now, ZoneInfo("America/Los_Angeles"))
+        amount = f"{cap['amount']:g}"
+        currency = cap.get("currency") or ""
+        symbol = {"EUR": "€", "GBP": "£", "USD": "$"}.get(currency)
+        value = f"{symbol}{amount}" if symbol else f"{amount} {currency}".strip()
+        bars.append({"name": "mo", "title": "Vertex project cap · balance unavailable",
+                     "value": f"{value} cap", "resets": resets})
+    return bars
+
+
 def read_account(acct):
     out = {k: v for k, v in acct.items() if not k.startswith("_")}
     out.update(bars=[], error=None)
     try:
         now = time.time()
-        out["bars"] = [project(b, now) for b in {"claude": claude, "codex": codex}[acct["kind"]](acct)]
+        out["bars"] = [project(b, now) for b in {"claude": claude, "codex": codex, "agy": agy}[acct["kind"]](acct)]
     except Exception as e:  # one account failing must not hide the others
         out["error"] = str(e) or type(e).__name__
     return out

@@ -3,8 +3,8 @@ import { h_flex, v_flex } from "gpui-base";
 import { exec, theme, props, appHome, layout, run } from "herdr";
 
 // Remaining quota for each subscription, one bar per rate-limit window.
-// Accounts are discovered on every machine of the herdr-core fleet by fetch.py; nothing is configured. sync.py puts the block (layout.json) into a layout derived from Herdr's current
-// `main`: layouts/main-mods.json.
+// fetch.py reads accounts on every machine in the herdr-core fleet.
+// sync.py adds the block to layouts/main-mods.json, derived from Herdr's current main layout.
 
 const REFRESH_MS = 5 * 60 * 1000;
 const ROW = 18;
@@ -12,7 +12,7 @@ const PAD = 8;
 const GAP = 5; // between accounts
 // Each agent's brand colour (Herdr's program table only has monochrome tiles). An account's
 // `color` in usage.json overrides it.
-const BRAND = { claude: "#d97757", codex: "#10a37f" };
+const BRAND = { claude: "#d97757", codex: "#10a37f", agy: "#4285f4" };
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -103,7 +103,7 @@ export default class Usage extends View {
     for (const a of this.data?.accounts ?? []) {
       const where = [a.machine, ...(a.also ?? [])].filter(Boolean).join(", ");
       rows.push({ heading: a.label, where });
-      if (!a.bars.length) rows.push({ error: a.error ?? "no data" });
+      if (!a.bars.length) rows.push({ error: a.error ?? (a.kind === "agy" ? "Quota unavailable" : "no data") });
       for (const b of a.bars) rows.push({ account: a.label, where, color: a.color ?? BRAND[a.kind], stale: Boolean(a.error), error: a.error, ...b });
     }
 
@@ -124,6 +124,22 @@ export default class Usage extends View {
           .child(div().flex_1().truncate().text_color(t.muted).child(r.heading))
           .child(div().flex_none().truncate().text_size(10).text_color(t.dim).child(r.where)));
       }
+      if (r.value !== undefined) {
+        const deadline = r.expires || r.resets;
+        const deadlineText = r.expires
+          ? (r.expires * 1000 <= Date.now() ? "expired" : `expires in ${compact(r.expires)}`)
+          : until(r.resets);
+        const tip = `${r.account} · ${r.title}: ${r.value}`
+          + (deadlineText ? `, ${deadlineText}` : "")
+          + (r.expires && r.resets ? `, ${until(r.resets)}` : "")
+          + (r.stale ? ` (stale: ${r.error})` : "");
+        const row = h_flex().h(ROW).flex_none().gap(6).items_center().tooltip(tip);
+        if (collapsed) return row.child(div().truncate().text_color(t.dim).child(r.name ?? ""));
+        return row
+          .child(div().w(30).flex_none().truncate().text_color(t.dim).child(r.name ?? ""))
+          .child(div().flex_1().truncate().text_color(r.stale ? t.dim : t.muted).child(r.value))
+          .child(div().w(24).flex_none().flex().justify_end().text_color(t.dim).child(deadline ? compact(deadline) : ""));
+      }
       if (r.used === undefined) return div().h(ROW).flex_none().truncate().text_color(t.dim).child(collapsed ? "" : r.error);
 
       const left = Math.min(100, 100 - r.used);
@@ -133,7 +149,7 @@ export default class Usage extends View {
       const color = r.stale ? t.dim : left < 10 ? t.blocked : (r.color ?? t.accent);
       const projColor = proj !== null && proj < 10 ? t.blocked : t.muted;
       const reset = r.resets ? compact(r.resets) : "";
-      const tip = `${r.account} ${r.name}: ${Math.round(left)}% left${r.resets ? `, ${until(r.resets)}` : ""}`
+      const tip = `${r.account} ${r.title ?? r.name}: ${Math.round(left)}% left${r.resets ? `, ${until(r.resets)}` : ""}`
         + (forecast ? `; at this pace ${forecast} left at reset` : "")
         + (forecast && r.runs_out > Date.now() / 1000 ? ` (runs out in ${compact(r.runs_out)})` : "")
         + (r.stale ? ` (stale: ${r.error})` : "") + (r.where ? ` · ${r.where}` : "");

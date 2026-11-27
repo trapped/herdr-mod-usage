@@ -1,10 +1,10 @@
 # herdr-mod-usage
 
 A small panel for the [Herdr](https://herdr.dev) desktop app that shows how much quota is left on
-your Claude and Codex subscriptions: one bar per rate-limit window (5-hour, 7-day, per-model),
+your Claude, Codex and Antigravity accounts: one bar per rate-limit window (5-hour, 7-day, per-model),
 in each agent's colour, with when it resets and how much you will likely have left by then. It sits in the sidebar, above the footer.
 
-Both quota sources are undocumented and may change. The panel runs on macOS; other machines in the
+Some quota sources are undocumented and may change. The panel runs on macOS; other machines in the
 fleet can be macOS or Linux. Needs herdr-core (`hc`) for the multi-machine view.
 
 ## Install
@@ -19,12 +19,13 @@ The folder must be called `usage`.
 
 ## Discovery
 
-Nothing to configure. The panel shows every subscription on every machine, and every machine shows
+The panel discovers subscriptions on each machine, and every machine shows
 the same list.
 
 - **On each machine** it looks for Claude logins in `~/.claude`, `~/.claude-*` and `$CLAUDE_CONFIG_DIR`,
   and for Codex ChatGPT logins in `~/.codex`, `~/.codex-*` and `$CODEX_HOME`. Directories with no
-  OAuth login (and Codex API-key logins, which cannot report limits) are skipped.
+  OAuth login (and Codex API-key logins, which cannot report limits) are skipped. It also finds a
+  signed-in Antigravity CLI on macOS, or an explicitly configured Google Cloud project using ADC.
 - **Across machines** it asks `hc machine ls` for the herdr-core peers and reads each one through
   `hc exec -i`. A peer's peers that this machine does not know are reached through it (one hop), so a
   machine need not be paired with all the others.
@@ -71,7 +72,7 @@ curl -s https://api.anthropic.com/api/oauth/usage \
 | Account type | Fields used |
 |---|---|
 | Subscription | `limits[]`: `percent` (used) and `resets_at`; `kind` is `session` (5-hour), `weekly_all` (7-day) or `weekly_scoped`, whose `scope.model.display_name` names the model. Older shape: `five_hour` and `seven_day` with `utilization` |
-| Enterprise | those are empty; `extra_usage.utilization` is the percent of the monthly limit |
+| Enterprise | those are empty; `extra_usage.utilization` is the percent of the monthly limit, which resets at 00:00 UTC on the first of the next month |
 
 `fetch.py` reads the token and calls the endpoint in one process, so the token never appears on
 a command line.
@@ -85,6 +86,24 @@ be null): `usedPercent`, `windowDurationMins`, `resetsAt` (unix seconds).
 - It needs a ChatGPT login. With an API key it fails with "chatgpt authentication required to
   read rate limits".
 - One login per `CODEX_HOME`.
+
+### Antigravity
+
+With agy 1.1.11 or later, the panel reads the built-in JSON reports from
+`agy --print /usage --output-format json` and `agy --print /credits --output-format json`.
+These reports take no model turn. Model bars show remaining quota and reset times. The short labels
+`G`, `3P`, and `A` stand for Gemini, Claude/GPT, and Argon. Hover for the full model group name.
+The AI credits row shows the balance and expiration when the CLI reports them.
+
+For a Google Cloud project, create `~/.config/herdr-app/usage-agy.json`, next to the
+`mods` directory. Set `adc_project` to the project ID and optionally set `location` (defaults to
+`global`). Sign in with Application Default Credentials and set their quota project to match.
+If the project has a monthly Google Cloud spend cap, set `monthly_cap` to an object with
+`amount` and `currency`. This shows the configured cap and when its calendar month rolls over
+in Pacific time. It shows billing balance as unavailable because agy's reports do not include it.
+
+### Fleet transport
+
 A peer is read by sending it `fetch.py` on stdin (`hc exec -i --on <machine> -- python3 -c ...`):
 it needs Python 3.9+ and the providers' normal logins, but not an installed copy of the mod. Tokens
 stay on the machine that owns the login; only quota data comes back. A peer without Python is skipped,

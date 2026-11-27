@@ -1,4 +1,5 @@
 import base64
+from datetime import datetime, timezone
 import json
 import subprocess
 import tempfile
@@ -23,6 +24,10 @@ class Home:
         patcher = patch.object(fetch, "HOME", self.path)
         patcher.start()
         test.addCleanup(patcher.stop)
+        env = patch.dict(fetch.os.environ, {key: "" for key in (
+            "CLAUDE_CONFIG_DIR", "CODEX_HOME", "HERDR_APP_HOME", "CLOUDSDK_CONFIG", "GOOGLE_APPLICATION_CREDENTIALS")})
+        env.start()
+        test.addCleanup(env.stop)
 
     def claude(self, name, plan="max", tier="default_claude_max_20x", uuid="u1", token="t", in_home_json=False):
         d = self.path / name
@@ -132,6 +137,63 @@ class ProjectionTests(unittest.TestCase):
         bar = {"used": 0, "window": 100, "resets": 100}
         fetch.project(bar, 50)
         self.assertEqual(bar["projected"], 100.0)
+
+
+class ClaudeUsageTests(unittest.TestCase):
+    def test_enterprise_monthly_spend_has_a_utc_reset(self):
+        now = datetime(2026, 12, 29, tzinfo=timezone.utc).timestamp()
+        reset = datetime(2027, 1, 1, tzinfo=timezone.utc).timestamp()
+        data = {"limits": [], "five_hour": None, "seven_day": None, "extra_usage": {"utilization": 42}}
+        with patch.object(fetch.urllib.request, "urlopen"), patch.object(fetch.json, "load", return_value=data), \
+                patch.object(fetch.time, "time", return_value=now):
+            bars = fetch.claude({"_oauth": {"accessToken": "test"}})
+        self.assertEqual(bars, [{"name": "mo", "used": 42, "resets": reset, "window": 31 * 86400}])
+
+
+class AgyUsageTests(unittest.TestCase):
+    def test_quota_groups_keep_their_windows_and_reset_times(self):
+        reset = datetime(2026, 12, 1, 8, tzinfo=timezone.utc).timestamp()
+        report = {"groups": [{"name": "Gemini Models", "buckets": [
+            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.75,
+             "reset_time": "2026-12-01T08:00:00Z"},
+            {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.0, "reset_in_seconds": 3600},
+            {"id": "disabled", "disabled": True, "remaining_fraction": 1.0},
+        ]}]}
+        weekly, session = fetch.agy_quota(report, reset - 7200)
+        self.assertEqual((weekly["name"], weekly["used"], weekly["window"], weekly["resets"]),
+                         ("G 7d", 25, fetch.WEEK, reset))
+        self.assertEqual((session["name"], session["used"], session["window"], session["resets"]),
+                         ("G 5h", 100, fetch.SESSION, reset - 3600))
+
+    def test_credits_keep_a_zero_balance_and_its_expiration(self):
+        row, = fetch.agy_credits({"remaining_credits": 0, "expires_at": "2026-12-01T08:00:00Z"})
+        self.assertEqual(row["value"], "0 credits")
+        self.assertEqual(row["expires"], datetime(2026, 12, 1, 8, tzinfo=timezone.utc).timestamp())
+        self.assertEqual(fetch.agy_credits({}), [])
+
+    def test_report_accepts_builtin_json_and_rejects_model_output(self):
+        msg = {"status": "SUCCESS", "num_turns": 0, "command": {"name": "usage", "data": {"groups": []}}}
+        with patch.object(fetch.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, json.dumps(msg))) as run:
+            self.assertEqual(fetch.agy_report("/bin/agy", "usage", {}), {"groups": []})
+            self.assertIn("/usage", run.call_args.args[0])
+            self.assertIs(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+        msg["num_turns"] = 1
+        with patch.object(fetch.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, json.dumps(msg))):
+            with self.assertRaisesRegex(RuntimeError, "agy /usage failed"):
+                fetch.agy_report("/bin/agy", "usage", {})
+
+    def test_vertex_cap_with_empty_reports_has_a_reset_but_no_balance(self):
+        now = datetime(2026, 12, 1, 7, tzinfo=timezone.utc).timestamp()
+        account = {"_binary": "/bin/agy", "_agy": {"adc_project": "example-project",
+                   "monthly_cap": {"amount": 100, "currency": "EUR"}}}
+        with patch.object(fetch.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "1.5.18")), \
+                patch.object(fetch, "agy_report", side_effect=[{"groups": []}, {}]) as read, \
+                patch.object(fetch.time, "time", return_value=now):
+            row, = fetch.agy(account)
+        self.assertEqual(read.call_args.args[2]["GOOGLE_CLOUD_QUOTA_PROJECT"], "example-project")
+        self.assertEqual(row["value"], "€100 cap")
+        self.assertEqual(row["resets"], now + 3600)
+        self.assertNotIn("used", row)
 
 
 def machine(name, accounts=(), peers=(), me=None):
