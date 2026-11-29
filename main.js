@@ -33,9 +33,9 @@ function until(resets) {
   return `resets in ${mins}m`;
 }
 
-// "40m", "14h", "3d": how long until the window resets.
-function compact(resets) {
-  const mins = Math.round((resets - Date.now() / 1000) / 60);
+// "40m", "14h", "3d": time remaining until a refresh or suggested redemption.
+function compact(target, now = Date.now() / 1000) {
+  const mins = Math.round((target - now) / 60);
   if (mins <= 0) return "↺";
   if (mins >= 2880) return `${Math.round(mins / 1440)}d`;
   if (mins >= 120) return `${Math.round(mins / 60)}h`;
@@ -53,11 +53,11 @@ function projectedPercent(left, projected) {
   return `${wholeProjected}%`;
 }
 
-function resetTime(epoch, exact = false) {
+function resetTime(epoch) {
   const date = new Date(epoch * 1000);
   const time = `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
   const day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][date.getDay()];
-  return exact ? `${day} ${date.getDate()}/${date.getMonth() + 1}/${date.getFullYear()} ${time}` : `${day} ${time}`;
+  return `${day} ${date.getDate()}/${date.getMonth() + 1}/${date.getFullYear()} ${time}`;
 }
 
 function resetBadge(account, now) {
@@ -71,34 +71,35 @@ function resetBadge(account, now) {
   const stale = account.error || now - (account.at ?? 0) > 2 * REFRESH_MS / 1000 || a.state === "stale";
   const state = stale ? "stale" : a.grant?.expires && a.grant.expires <= now ? "check" : a.state;
   const target = a.target ?? (a.grant?.expires && a.grant.expires - 15 * 60);
-  const status = { use: "Use now", due: target > now ? `By ${resetTime(target)}` : "Check now",
+  const status = { use: "Use now", due: target >= now + 30 ? compact(target, now) : "Check now",
     hold: "Hold", check: "Check", stale: "Stale" }[state];
   const details = grants.map((g) => {
     const refill = Object.entries(g.used).map(([key, percent]) => {
       const name = { five_hour: "5h", seven_day: "7d", seven_day_overage_included: "Fable" }[key] ?? key;
       return `${name} +${Math.round(percent)}%`;
     }).join(", ");
-    const expiry = g.expires ? `expires ${resetTime(g.expires, true)}` : "no expiry reported";
+    const expiry = g.expires ? `expires ${resetTime(g.expires)}` : "no expiry reported";
     return `${g.count} ${g.scope} · ${expiry}${refill ? ` · ${refill} at last read` : ""}`;
   });
   if (count > grants.reduce((sum, g) => sum + g.count, 0)) details.push("Some reset details are unavailable.");
-  if (stale) details.push(`Refresh pending · last read ${resetTime(info.at, true)}`);
+  if (stale) details.push(`Refresh pending · last read ${resetTime(info.at)}`);
   else {
     if (state === "use") details.push("Redeem in the provider’s Usage settings to keep working.");
+    if (state === "due" && target > now) details.push(`Suggested redemption by ${resetTime(target)}.`);
     if (state === "due" && a.recovery != null) details.push(`At the current pace, the reset restores up to ${a.recovery}% at the suggested time.`);
     if (state === "due" && a.forecast_end && a.gain === 0) details.push("The regular refresh also covers your current pace. Redeem if you expect extra work.");
     if (a.reason) details.push(a.reason);
-    if (a.forecast_end && a.gain > 0) details.push(`About ${a.gain}h more work at this pace through ${resetTime(a.forecast_end, true)}.`);
+    if (a.forecast_end && a.gain > 0) details.push(`About ${a.gain}h more work at this pace through ${resetTime(a.forecast_end)}.`);
     if (a.paired > now) {
       let effect = "keeps the second reset in play";
       if (a.pair_gain > 0) effect += ` and adds about ${a.pair_gain}h of work`;
       if (a.pair_gain < 0) effect += ` with about ${-a.pair_gain}h less work overall`;
-      details.push(`Redeeming by ${resetTime(a.paired, true)} ${effect} at this pace.`);
+      details.push(`Redeeming by ${resetTime(a.paired)} ${effect} at this pace.`);
     }
     if (state === "hold" && account.kind === "claude") {
       const weekly = account.bars.find((b) => b.name === "7d");
       if (weekly?.resets > now && weekly.resets < (grants[0]?.expires ?? Infinity))
-        details.push(`Review after the regular refresh ${resetTime(weekly.resets, true)}.`);
+        details.push(`Review after the regular refresh ${resetTime(weekly.resets)}.`);
     }
     if (a.prefer && state === "due" && target > now) details.push(`Use ${account.label} for flexible work before this deadline.`);
   }
