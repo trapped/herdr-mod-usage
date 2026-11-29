@@ -34,8 +34,10 @@ the same list.
 - **Labels** come from the plan: `Claude Max 20x`, `Claude Ent`, `Codex Plus`. Two logins of one plan on
   one machine get their directory appended.
 
-Each account has a heading (label left, machine right) and one bar per rate-limit window: name, bar,
-percent left, time until reset (`3d`), and the projected percent left at reset (`→23%`).
+Accounts are grouped by machine. The machine name appears once beside the first account in the
+group. Each rate-limit window shows its bar, percent left, time to refresh (`3d`), and projected
+percent left at refresh (`→23%`). To hide a provider in a particular Herdr window, set
+`hide_providers` in `~/.config/herdr-app/usage-sidebar.json` to a list of `claude`, `codex`, or `agy`.
 
 The projection extrapolates the average pace of the current window: `used / elapsed * window`. It
 shows nothing in the first 5% of a window. A red forecast such as `→-40%` means the current
@@ -46,6 +48,20 @@ the pace spends before reset.
 The panel refreshes every 5 minutes. A bar turns red below 10% left and grey when its last read
 failed (it keeps the last good value); an unreachable machine keeps its last accounts in grey.
 Hover a row for the details.
+
+### Banked resets
+
+Available resets appear in the account heading, with guidance to hold, check, or redeem by a
+suggested time. Hover for the exact expiration, the covered allowances and how much they could
+refill. Click the badge to open the provider's Usage settings and confirm the active account there.
+Herdr's forecast assumes the observed rate of usage continues. It gives expiring credits a
+15-minute buffer and treats overlapping limits as constraints on the same work.
+
+For Codex, the forecast compares keeping the scheduled refresh, redeeming near expiry or projected
+exhaustion, and redeeming earlier to leave time to use a second expiring credit. It accounts for
+the new refresh times and the requirement that at least one covered allowance be below 80%
+remaining. For Claude, the forecast respects the grant scope and checks whether a regular refresh
+comes first. A model-specific grant can only reclaim usage covered by that grant.
 
 ## The layout
 
@@ -75,13 +91,18 @@ curl -s https://api.anthropic.com/api/oauth/usage \
 | Enterprise | those are empty; `extra_usage.utilization` is the percent of the monthly limit, which resets at 00:00 UTC on the first of the next month |
 
 `fetch.py` reads the token and calls the endpoint in one process, so the token never appears on
-a command line.
+a command line. It requests banked reset details with `cedar_ember=1` and the installed Claude Code
+version at most once an hour per account on the owning machine. The cache contains normalized grant
+data and honors the provider's `Retry-After` header. Grant eligibility and scope come from
+`usable_now`, `clears`, and `percent_used`.
 
 ### Codex
 
 `codex app-server` speaks JSON-RPC over stdio. Send `initialize`, then `initialized`, then
 `account/rateLimits/read`, and read `rateLimits.primary` and `rateLimits.secondary` (either may
 be null): `usedPercent`, `windowDurationMins`, `resetsAt` (unix seconds).
+The same response contains `rateLimitResetCredits` with the available count and per-reset expiry
+when the app-server and backend provide details.
 
 - It needs a ChatGPT login. With an API key it fails with "chatgpt authentication required to
   read rate limits".

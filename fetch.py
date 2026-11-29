@@ -9,7 +9,7 @@ Tokens stay on the machine that owns the login; only quota data comes back.
 
 Output: {"at": <unix>,
          "machines": [{"id", "name", "error"}],
-         "accounts": [{"id", "label", "kind", "machine", "mid", "also", "bars", "error"}]}
+         "accounts": [{"id", "label", "kind", "machine", "mid", "also", "bars", "error", "resets"}]}
 A bar is {"name", "used", "resets", "window", "projected", "runs_out"}: `projected` is the percent left at
 reset if the pace so far in this window continues, `runs_out` when it would hit zero first.
 Rows with an absolute amount carry `value` in place of `used` and may carry `expires`.
@@ -17,6 +17,7 @@ How each source works: README.md.
 """
 import base64
 import collections
+import fcntl
 import hashlib
 import json
 import math
@@ -32,6 +33,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from zoneinfo import ZoneInfo
 
 HOME = Path.home()
@@ -48,7 +50,7 @@ def send(o):
     p.stdin.write(json.dumps(o) + "\n"); p.stdin.flush()
 send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "herdr-usage", "version": "1"}}})
 send({"method": "initialized"})
-send({"id": 2, "method": "account/rateLimits/read", "params": {"excludeResetCreditDetails": True}})
+send({"id": 2, "method": "account/rateLimits/read"})
 out = {"error": {"message": "timeout"}}
 while select.select([p.stdout], [], [], 20)[0]:
     line = p.stdout.readline()
@@ -65,6 +67,9 @@ RUNNER = ("import json,sys; ns={'__name__':'remote_usage'}; exec(sys.stdin.read(
 
 WEEK = 7 * 86400
 SESSION = 5 * 3600
+HOUR = 3600
+CLAUDE_USAGE = "https://api.anthropic.com/api/oauth/usage"
+RESET_BUFFER = 15 * 60
 
 
 def calendar_month(now, zone=timezone.utc):
@@ -97,17 +102,25 @@ def window(minutes):
     return f"{minutes}m"
 
 
+def pace(bar, now):
+    """Current-window average, in percentage points per second."""
+    win, resets, used = bar.get("window"), bar.get("resets"), bar.get("used")
+    if not win or not resets or used is None:
+        return None
+    elapsed = now - (resets - win)
+    if elapsed < 0.05 * win or elapsed > win:  # too early to extrapolate, or the window already rolled over
+        return None
+    return used / elapsed
+
+
 def project(bar, now):
     """Add `projected` (percent left at reset at the pace so far) and `runs_out` (unix, if before reset)."""
     bar["projected"] = bar["runs_out"] = None
-    win, resets, used = bar.get("window"), bar.get("resets"), bar.get("used")
-    if not win or not resets or used is None:
+    rate = pace(bar, now)
+    if rate is None:
         return bar
+    win, resets = bar["window"], bar["resets"]
     start = resets - win
-    elapsed = now - start
-    if elapsed < 0.05 * win or elapsed > win:  # too early to extrapolate, or the window already rolled over
-        return bar
-    rate = used / elapsed
     bar["projected"] = round(100 - rate * win, 1)
     if rate > 0 and start + 100 / rate < resets:
         bar["runs_out"] = int(start + 100 / rate)
@@ -270,18 +283,130 @@ def discover():
 
 # --- reading --------------------------------------------------------------------------------
 
-def claude(acct):
-    token = acct["_oauth"]["accessToken"]
+def claude_usage(acct, version=None):
     req = urllib.request.Request(
-        "https://api.anthropic.com/api/oauth/usage",
-        headers={"Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20",
-                 "User-Agent": "herdr-usage"})
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.load(resp)
-    except urllib.error.HTTPError as e:
-        raise RuntimeError("login expired" if e.code == 401 else f"http {e.code}")
+        CLAUDE_USAGE + ("?cedar_ember=1" if version else ""),
+        headers={"Authorization": "Bearer " + acct["_oauth"]["accessToken"],
+                 "anthropic-beta": "oauth-2025-04-20", "Accept": "application/json",
+                 "User-Agent": f"claude-cli/{version} (external, cli)" if version else "herdr-usage"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.load(resp)
+    if not isinstance(data, dict) or data.get("error"):
+        raise RuntimeError("Claude usage unavailable")
+    return data
 
+
+def claude_version(acct):
+    binary = shutil.which("claude", path=os.environ.get("PATH", "") + ":" + EXTRA_PATH)
+    if not binary:
+        return None
+    try:
+        result = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=3,
+                                env={**os.environ, "CLAUDE_CONFIG_DIR": acct["dir"]})
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    match = re.match(r"\d+\.\d+\.\d+", result.stdout)
+    return match.group() if result.returncode == 0 and match else None
+
+
+def claude_resets(data, now):
+    block = data.get("cedar_ember")
+    if not isinstance(block, dict):
+        return None
+    if block.get("ineligible_reason") == "no_grant":
+        return {"count": 0, "grants": [], "at": now}
+    if block.get("eligible") is not True or not isinstance(block.get("grants"), list):
+        return None
+    grants = []
+    for row in block["grants"]:
+        if not isinstance(row, dict) or type(row.get("resets_left")) is not int:
+            return None
+        ends = row.get("ends_at")
+        expires = ends if number(ends) else timestamp(ends)
+        starts_at = row.get("starts_at")
+        starts = starts_at if number(starts_at) else timestamp(starts_at)
+        if ends is not None and expires is None:
+            return None
+        if row["resets_left"] <= 0 or (expires is not None and expires <= now) or (starts and starts > now):
+            continue
+        clears = row.get("clears")
+        clears = [key for key in clears if isinstance(key, str)] if isinstance(clears, list) else []
+        kind = row.get("type")
+        fable = row.get("gives_back_weekly") is True and "seven_day_overage_included" in clears
+        scope = ({"weekly": "Weekly reset", "full": "Full reset"}.get(kind, "Limit reset")
+                 if not fable else "Fable reset")
+        used = row.get("percent_used")
+        used = used if isinstance(used, dict) else {}
+        grants.append({"count": row["resets_left"], "expires": expires, "scope": scope, "clears": clears,
+                       "used": {key: used[key] for key in clears if number(used.get(key))},
+                       "usable": row.get("usable_now") is True and row.get("paused") is not True,
+                       "requires_limit": row.get("use_requires_limit") is True})
+    cooldown = block.get("cooldown_until")
+    return {"count": sum(g["count"] for g in grants), "grants": grants, "at": now,
+            "cooldown": cooldown if number(cooldown) else timestamp(cooldown)}
+
+
+def retry_delay(error, now):
+    header = error.headers.get("Retry-After") if error.headers else None
+    try:
+        delay = float(header)
+    except (TypeError, ValueError):
+        try:
+            delay = parsedate_to_datetime(header).timestamp() - now
+        except (TypeError, ValueError, OverflowError):
+            delay = HOUR
+    return max(5 * 60, delay) if math.isfinite(delay) else HOUR
+
+
+def claude_read(acct, now):
+    # The cache is shared by fleet reads arriving on the machine that owns this login.
+    # It stores only normalized grant inventory and retry times, never credentials.
+    cache = HOME / ".cache" / "herdr-usage"
+    try:
+        cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(cache / ("claude-" + short(acct["who"]) + ".json"), os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        return claude_usage(acct), None
+    with os.fdopen(fd, "r+") as store:
+        fcntl.flock(store, fcntl.LOCK_EX)
+        try:
+            saved = json.load(store)
+        except ValueError:
+            saved = {}
+        if not isinstance(saved, dict):
+            saved = {}
+        if saved.get("retry_at", 0) > now:
+            raise RuntimeError("http 429")
+        version = None
+        if saved.get("check_at", 0) <= now:
+            version = claude_version(acct)
+            saved["check_at"] = now + HOUR
+        try:
+            try:
+                data = claude_usage(acct, version)
+            except urllib.error.HTTPError as e:
+                if not version or e.code not in (400, 403, 404, 422):
+                    raise
+                data = claude_usage(acct)
+                version = None
+            if version:
+                inventory = claude_resets(data, now)
+                if inventory is not None:
+                    saved["resets"] = inventory
+            return data, saved.get("resets")
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                saved["retry_at"] = now + retry_delay(e, now)
+            if e.code == 401:
+                saved.pop("resets", None)
+            raise RuntimeError("login expired" if e.code == 401 else f"http {e.code}") from None
+        finally:
+            store.seek(0)
+            json.dump(saved, store)
+            store.truncate()
+
+
+def claude_bars(data, now):
     bars = []
     # `limits` is the newer shape and the only place model-scoped weekly limits appear.
     for lim in data.get("limits") or []:
@@ -297,7 +422,7 @@ def claude(acct):
                 bars.append({"name": name, "used": w["utilization"], "resets": timestamp(w.get("resets_at")), "window": win})
     extra = data.get("extra_usage")
     if not bars and extra and extra.get("utilization") is not None:
-        resets, duration = calendar_month(time.time())
+        resets, duration = calendar_month(now)
         bars.append({"name": "mo", "used": extra["utilization"],
                      "resets": timestamp(extra.get("resets_at")) or resets, "window": duration})
     return bars
@@ -311,7 +436,8 @@ def codex(acct):
     msg = json.loads(r.stdout.strip().splitlines()[-1])
     if "error" in msg:
         raise RuntimeError(msg["error"].get("message", "error")[:60])
-    limits = msg["result"]["rateLimits"]
+    result = msg["result"]
+    limits = (result.get("rateLimitsByLimitId") or {}).get("codex") or result["rateLimits"]
     bars = []
     for key in ("primary", "secondary"):
         w = limits.get(key)
@@ -319,7 +445,159 @@ def codex(acct):
             mins = w.get("windowDurationMins")
             bars.append({"name": window(mins), "used": w["usedPercent"], "resets": w.get("resetsAt"),
                          "window": mins * 60 if mins else None})
-    return bars
+    return bars, result.get("rateLimitResetCredits")
+
+
+def codex_resets(summary, bars, now):
+    if not isinstance(summary, dict) or type(summary.get("availableCount")) is not int:
+        return None
+    grants = []
+    listed = 0
+    for row in summary.get("credits") or []:
+        if not isinstance(row, dict) or row.get("status") != "available":
+            continue
+        listed += 1
+        expires = row.get("expiresAt")
+        if number(expires) and expires <= now:
+            continue
+        covered = row.get("resetType") == "codexRateLimits"
+        grants.append({"count": 1, "expires": expires if number(expires) else None,
+                       "scope": "Codex reset" if covered else "Limit reset",
+                       "used": {b["name"]: b["used"] for b in bars} if covered else {}, "known_scope": covered})
+    count = len(grants) + max(0, summary["availableCount"] - listed)
+    return {"count": count, "grants": grants, "at": now}
+
+
+def simulate_codex(bars, rates, now, end, actions):
+    """Seconds of work served at the observed pace, with natural refreshes and optional redemptions."""
+    used = [min(100, b["used"]) for b in bars]
+    resets = [b["resets"] for b in bars]
+    actions = iter(actions)
+    action = next(actions, math.inf)
+    served = 0
+    applied = []
+    while now < end:
+        for i, bar in enumerate(bars):
+            if resets[i] <= now:
+                used[i], resets[i] = 0, now + bar["window"]
+        if action <= now:
+            if max(used) > 20:  # OpenAI requires less than 80% remaining in at least one covered window.
+                applied.append((action, max(used)))
+                for i, bar in enumerate(bars):
+                    if used[i] > 0:
+                        used[i], resets[i] = 0, now + bar["window"]
+            action = next(actions, math.inf)
+        interval = min(end, action, *resets) - now
+        # Working uses every active allowance at the same time. The first to run out stops work.
+        work = min(interval, *(max(0, 100 - p) / rate if rate else math.inf for p, rate in zip(used, rates)))
+        served += work
+        used = [min(100, p + rate * work) for p, rate in zip(used, rates)]
+        now += interval
+    return served, applied
+
+
+def codex_advice(bars, grants, now):
+    known = [g for g in grants if g["known_scope"]]
+    if not known or not bars:
+        return {"state": "check"}
+    first = known[0]
+    expires = first["expires"]
+    usable = max(b["used"] for b in bars) > 20
+    if usable and any(b["used"] >= 100 and (b.get("resets") or math.inf) > now + RESET_BUFFER for b in bars):
+        return {"state": "use", "grant": first}
+    expiry_target = max(now, expires - RESET_BUFFER) if expires is not None else math.inf
+    running_out = sorted({max(now, b["runs_out"]) for b in bars if b.get("runs_out") and now < b["runs_out"] < expiry_target})
+    deadline = min(expiry_target, *(running_out or [math.inf]))
+    urgent = deadline <= now + 48 * HOUR
+    rates = [pace(b, now) for b in bars]
+    if not urgent:
+        return {"state": "hold", "grant": first}
+    if not all(rate is not None for rate in rates):
+        return {"state": "due" if usable and expires is not None else "check", "grant": first}
+
+    # Compare policies through a full window after the near-term decision.
+    end = min(expiry_target, now + 48 * HOUR) + RESET_BUFFER + max(b["window"] for b in bars)
+    baseline, _ = simulate_codex(bars, rates, now, end, ())
+    best_at = expiry_target if expiry_target < end else deadline
+    best_work, applied = simulate_codex(bars, rates, now, end, (best_at,))
+    for at in running_out:
+        if at >= end:
+            break
+        work, alternative = simulate_codex(bars, rates, now, end, (at,))
+        if alternative and work > best_work + 1:
+            best_work, applied, best_at = work, alternative, at
+
+    advice = {"state": "hold", "grant": first, "forecast_end": end, "gain": round((best_work - baseline) / HOUR, 1)}
+    if applied and best_work >= baseline - 1:
+        advice.update(state="due", target=best_at, recovery=round(applied[0][1]), prefer=best_at > now and usable)
+    elif applied:
+        advice["reason"] = "Keeping the scheduled refresh serves more work at this pace."
+    else:
+        advice["reason"] = "At this pace no covered allowance qualifies by the deadline."
+
+    second = known[1] if len(known) > 1 else None
+    if applied and second and second["expires"] and max(rates) > 0:
+        second_at = second["expires"] - RESET_BUFFER
+        # Estimate when a fresh allowance can again have >20% used, then verify both actions against all windows.
+        paired_at = min(best_at, second_at - 20.1 / max(rates))
+        if now <= paired_at < best_at and second_at < end:
+            work, pair = simulate_codex(bars, rates, now, end, (paired_at, second_at))
+            if len(pair) == 2:
+                advice["paired"] = paired_at
+                advice["pair_gain"] = round((work - max(best_work, baseline)) / HOUR, 1)
+                if work > max(best_work, baseline) + 1:
+                    advice.update(state="due", target=paired_at, recovery=round(pair[0][1]),
+                                  gain=round((work - baseline) / HOUR, 1))
+    return advice
+
+
+CLAUDE_WINDOWS = {"five_hour": "5h", "seven_day": "7d", "seven_day_overage_included": "Fable"}
+
+
+def claude_advice(bars, grants, cooldown, now):
+    by_name = {b["name"].casefold(): b for b in bars}
+    urgent = None
+    for grant in grants:
+        expires = grant["expires"]
+        covered = [by_name[name.casefold()] for key, name in CLAUDE_WINDOWS.items()
+                   if key in grant["clears"] and name.casefold() in by_name]
+        usable = grant["usable"] and (not cooldown or cooldown <= now)
+        blocked = [b for b in bars if (b in covered or b["name"] in ("5h", "7d"))
+                   and b["used"] >= 100 and (b.get("resets") or math.inf) > now + RESET_BUFFER]
+        if usable and blocked and all(b in covered for b in blocked):
+            return {"state": "use", "grant": grant}
+        predicted = min((b["runs_out"] for b in covered if b.get("runs_out") and b["runs_out"] > now), default=math.inf)
+        if usable and not blocked and predicted < min(expires or math.inf, now + 48 * HOUR):
+            if not urgent or predicted < urgent.get("target", math.inf):
+                urgent = {"state": "due", "grant": grant, "target": predicted}
+        if urgent or expires is None or expires > now + 48 * HOUR:
+            continue
+        if covered and all(b.get("resets") and now < b["resets"] < expires - RESET_BUFFER for b in covered):
+            continue  # Wait for the free refresh before deciding whether the expiring grant adds anything.
+        if usable and (not grant["requires_limit"] or blocked) and any(p > 0 for p in grant["used"].values()):
+            urgent = {"state": "due", "grant": grant, "target": max(now, expires - RESET_BUFFER), "prefer": True}
+        else:
+            urgent = {"state": "check", "grant": grant}
+    if urgent:
+        return urgent
+    return {"state": "hold", "grant": grants[0]} if grants else {"state": "check"}
+
+
+def reset_advice(inventory, bars, kind, now):
+    if inventory is None:
+        return None
+    grants = sorted((g for g in inventory["grants"] if g["expires"] is None or g["expires"] > now),
+                    key=lambda g: g["expires"] if g["expires"] is not None else math.inf)
+    count = sum(g["count"] for g in grants) if kind == "claude" else inventory["count"]
+    if not count:
+        return {"count": 0}
+    if kind == "claude" and now - inventory["at"] > HOUR + 5 * 60:
+        advice = {"state": "stale"}
+    elif kind == "claude":
+        advice = claude_advice(bars, grants, inventory.get("cooldown"), now)
+    else:
+        advice = codex_advice(bars, grants, now)
+    return {"count": count, "grants": grants, "at": inventory["at"], "advice": advice}
 
 
 def agy_report(binary, name, env):
@@ -415,7 +693,19 @@ def read_account(acct):
     out.update(bars=[], error=None)
     try:
         now = time.time()
-        out["bars"] = [project(b, now) for b in {"claude": claude, "codex": codex, "agy": agy}[acct["kind"]](acct)]
+        kind = acct["kind"]
+        inventory = None
+        if kind == "claude":
+            data, inventory = claude_read(acct, now)
+            bars = claude_bars(data, now)
+        elif kind == "codex":
+            bars, summary = codex(acct)
+            inventory = codex_resets(summary, bars, now)
+        else:
+            bars = agy(acct)
+        out["bars"] = [project(b, now) for b in bars]
+        if kind != "agy":
+            out["resets"] = reset_advice(inventory, bars, kind, now)
     except Exception as e:  # one account failing must not hide the others
         out["error"] = str(e) or type(e).__name__
     return out
@@ -479,6 +769,15 @@ def attempt(name, via=None):
         return None, str(e) or type(e).__name__
 
 
+def hidden_providers():
+    app_home = Path(os.getenv("HERDR_APP_HOME") or HOME / ".config/herdr-app")
+    try:
+        hidden = json.loads((app_home / "usage-sidebar.json").read_text()).get("hide_providers")
+    except (OSError, ValueError, AttributeError):
+        return set()
+    return {name for name in hidden if isinstance(name, str)} if isinstance(hidden, list) else set()
+
+
 def collect():
     top = topology()
     me = top["self"]
@@ -526,9 +825,10 @@ def collect():
                     accounts[key] = a
                 else:
                     kept["also"].append(m["name"])
-    return {"at": int(time.time()),
+    hidden = hidden_providers()
+    return {"at": int(time.time()), "hidden_providers": sorted(hidden),
             "machines": [{k: m[k] for k in ("id", "name", "error")} for m in machines],
-            "accounts": list(accounts.values())}
+            "accounts": [a for a in accounts.values() if a["kind"] not in hidden]}
 
 
 def main():

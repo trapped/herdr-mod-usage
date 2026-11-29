@@ -4,6 +4,7 @@ import json
 import subprocess
 import tempfile
 import unittest
+from urllib.error import HTTPError
 from pathlib import Path
 from unittest.mock import patch
 import fetch
@@ -144,10 +145,91 @@ class ClaudeUsageTests(unittest.TestCase):
         now = datetime(2026, 12, 29, tzinfo=timezone.utc).timestamp()
         reset = datetime(2027, 1, 1, tzinfo=timezone.utc).timestamp()
         data = {"limits": [], "five_hour": None, "seven_day": None, "extra_usage": {"utilization": 42}}
-        with patch.object(fetch.urllib.request, "urlopen"), patch.object(fetch.json, "load", return_value=data), \
-                patch.object(fetch.time, "time", return_value=now):
-            bars = fetch.claude({"_oauth": {"accessToken": "test"}})
+        bars = fetch.claude_bars(data, now)
         self.assertEqual(bars, [{"name": "mo", "used": 42, "resets": reset, "window": 31 * 86400}])
+
+
+class ResetTests(unittest.TestCase):
+    HOUR = 3600
+    NOW = 1800000000
+
+    def bar(self, name, used, duration, until):
+        return fetch.project({"name": name, "used": used, "window": duration, "resets": self.NOW + until}, self.NOW)
+
+    def codex(self, *expiries):
+        return {"availableCount": len(expiries), "credits": [
+            {"status": "available", "resetType": "codexRateLimits", "expiresAt": self.NOW + expiry}
+            for expiry in expiries]}
+
+    def test_codex_keeps_count_only_inventory(self):
+        bars = [self.bar("7d", 57, fetch.WEEK, 70 * self.HOUR)]
+        inv = fetch.codex_resets({"availableCount": 2, "credits": None}, bars, self.NOW)
+        self.assertEqual(fetch.reset_advice(inv, bars, "codex", self.NOW)["advice"]["state"], "check")
+        self.assertEqual(inv["count"], 2)
+
+    def test_codex_early_option_can_keep_second_credit_usable_without_more_work(self):
+        bars = [self.bar("7d", 57, fetch.WEEK, 70 * self.HOUR)]
+        inv = fetch.codex_resets(self.codex(26 * self.HOUR, 52 * self.HOUR), bars, self.NOW)
+        advice = fetch.reset_advice(inv, bars, "codex", self.NOW)["advice"]
+        self.assertEqual(advice["state"], "due")
+        self.assertEqual(advice["target"], self.NOW + 26 * self.HOUR - fetch.RESET_BUFFER)
+        self.assertLess(advice["paired"], advice["target"])
+        self.assertEqual(advice["pair_gain"], 0)
+
+    def test_codex_recommends_projected_exhaustion_when_it_serves_more_work(self):
+        bars = [self.bar("7d", 75, fetch.WEEK, 150 * self.HOUR)]
+        inv = fetch.codex_resets(self.codex(24 * self.HOUR), bars, self.NOW)
+        advice = fetch.reset_advice(inv, bars, "codex", self.NOW)["advice"]
+        self.assertEqual(advice["state"], "due")
+        self.assertEqual(advice["target"], self.NOW + 6 * self.HOUR)
+        self.assertGreater(advice["gain"], 0)
+
+    def test_codex_natural_refresh_before_expiry_can_make_grant_ineligible(self):
+        bars = [self.bar("7d", 30, fetch.WEEK, self.HOUR)]
+        inv = fetch.codex_resets(self.codex(4 * self.HOUR), bars, self.NOW)
+        advice = fetch.reset_advice(inv, bars, "codex", self.NOW)["advice"]
+        self.assertEqual(advice["state"], "hold")
+
+    def test_codex_simulation_treats_concurrent_windows_as_a_shared_constraint(self):
+        now = self.NOW
+        bars = [self.bar("5h", 99, fetch.SESSION, 3 * self.HOUR), self.bar("7d", 50, fetch.WEEK, 70 * self.HOUR)]
+        rates = [1 / 60, 1 / 60]
+        self.assertEqual(fetch.simulate_codex(bars, rates, now, now + self.HOUR, ())[0], 60)
+        self.assertEqual(fetch.simulate_codex(bars, rates, now, now + self.HOUR, (now,))[0], self.HOUR)
+
+    def claude(self, clears, used, kind="weekly", fable=False):
+        return {"cedar_ember": {"eligible": True, "grants": [
+            {"resets_left": 1, "ends_at": self.NOW + 24 * self.HOUR, "clears": clears, "percent_used": used,
+             "type": kind, "gives_back_weekly": fable, "usable_now": True}]}}
+
+    def test_claude_fable_scope_does_not_clear_general_weekly_limit(self):
+        inv = fetch.claude_resets(self.claude(["seven_day_overage_included"], {"seven_day_overage_included": 100},
+                                             kind="full", fable=True), self.NOW)
+        fable = self.bar("Fable", 100, fetch.WEEK, 48 * self.HOUR)
+        weekly = self.bar("7d", 100, fetch.WEEK, 48 * self.HOUR)
+        advice = fetch.reset_advice(inv, [fable, weekly], "claude", self.NOW)["advice"]
+        self.assertNotEqual(advice["state"], "use")
+        advice = fetch.reset_advice(inv, [fable], "claude", self.NOW)["advice"]
+        self.assertEqual((advice["state"], advice["grant"]["scope"]), ("use", "Fable reset"))
+
+    def test_claude_holds_through_regular_refresh_and_ages_cached_advice(self):
+        inv = fetch.claude_resets(self.claude(["seven_day"], {"seven_day": 17}), self.NOW)
+        bars = [self.bar("7d", 17, fetch.WEEK, 8 * self.HOUR)]
+        self.assertEqual(fetch.reset_advice(inv, bars, "claude", self.NOW)["advice"]["state"], "hold")
+        self.assertEqual(fetch.reset_advice(inv, bars, "claude", self.NOW + 2 * self.HOUR)["advice"]["state"], "stale")
+
+    def test_claude_429_backoff_is_shared_across_reads(self):
+        Home(self)
+        error = HTTPError(fetch.CLAUDE_USAGE, 429, "Too Many Requests", {"Retry-After": "1200"}, None)
+        acct = {"who": "test"}
+        with patch.object(fetch, "claude_version", return_value="2.1.332"), \
+                patch.object(fetch, "claude_usage", side_effect=[error, {}]) as read:
+            with self.assertRaisesRegex(RuntimeError, "429"):
+                fetch.claude_read(acct, self.NOW)
+            with self.assertRaisesRegex(RuntimeError, "429"):
+                fetch.claude_read(acct, self.NOW + 1199)
+            fetch.claude_read(acct, self.NOW + 1200)
+        self.assertEqual([call.args[-1] for call in read.call_args_list], ["2.1.332", None])
 
 
 class AgyUsageTests(unittest.TestCase):
