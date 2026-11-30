@@ -7,6 +7,8 @@ import { exec, theme, props, appHome, layout, run, checking } from "herdr";
 // sync.py adds the block to layouts/main-mods.json, derived from Herdr's current main layout.
 
 const REFRESH_MS = 5 * 60 * 1000;
+const EXPIRY_WARNING = 24 * 3600;
+const EXPIRY_URGENT = 3 * 3600;
 const ROW = 18;
 const PAD = 8;
 const ACCOUNT_GAP = 3;
@@ -74,9 +76,12 @@ function resetBadge(account, now) {
   const status = { use: "Use now", due: target >= now + 30 ? `By ${compact(target, now)}` : "Check now",
     hold: "Hold", check: "Check", stale: "Stale" }[state];
   const nextExpiry = Math.min(...grants.map((g) => g.expires ?? Infinity));
+  const expiresIn = nextExpiry - now;
   const missingDetails = count > grants.reduce((sum, g) => sum + g.count, 0);
   const expiry = nextExpiry === Infinity ? (missingDetails ? "Exp ?" : "No exp")
-    : `Exp ${nextExpiry < now + 30 ? "<1m" : compact(nextExpiry, now)}`;
+    : `Exp ${expiresIn < 30 ? "<1m" : compact(nextExpiry, now)}`;
+  const expiryTone = stale || expiresIn > EXPIRY_WARNING ? null
+    : expiresIn <= EXPIRY_URGENT ? "urgent" : "soon";
   const details = grants.map((g) => {
     const refill = Object.entries(g.used).map(([key, percent]) => {
       const name = { five_hour: "5h", seven_day: "7d", seven_day_overage_included: "Fable" }[key] ?? key;
@@ -108,15 +113,18 @@ function resetBadge(account, now) {
     if (a.prefer && state === "due" && target > now) details.push(`Use ${account.label} for flexible work before this deadline.`);
   }
   details.push("Click the badge to open Usage settings.");
-  return { label: `↻${count} · ${status} · ${expiry}`, tip: details.join("\n"), state, url: USAGE_SETTINGS[account.kind] };
+  return { label: `↻${count} · ${status}`, expiry, expiryTone, tip: details.join("\n"), state, url: USAGE_SETTINGS[account.kind] };
 }
 
 function badge(r, t, i, collapsed) {
   const color = r.state === "use" ? t.blocked : r.state === "due" ? t.muted : t.dim;
-  const label = div().id(`ur-${i}`).text_size(10).text_color(color).cursor_pointer()
-    .accessibility_label(`${r.label} · Open Usage settings`)
-    .on_click((_event, cx) => cx.open_url(r.url)).child(r.label);
-  return collapsed ? label.flex_1().truncate() : label.flex_none();
+  const expiryColor = r.expiryTone === "urgent" ? t.blocked : r.expiryTone === "soon" ? t.ansi3 : color;
+  const label = h_flex().id(`ur-${i}`).gap(3).items_center().text_size(10).text_color(color).cursor_pointer()
+    .accessibility_label(`${r.label} · ${r.expiry} · Open Usage settings`)
+    .on_click((_event, cx) => cx.open_url(r.url))
+    .child(div().min_w(0).truncate().child(`${r.label} ·`))
+    .child(div().flex_none().text_color(expiryColor).child(r.expiry));
+  return collapsed ? label.flex_1().min_w(0).overflow_hidden() : label.flex_none();
 }
 
 export default class Usage extends View {
