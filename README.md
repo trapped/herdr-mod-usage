@@ -63,8 +63,14 @@ Herdr's forecast assumes the observed rate of usage continues. It gives expiring
 For Codex, the forecast compares keeping the scheduled refresh, redeeming near expiry or projected
 exhaustion, and redeeming earlier to leave time to use a second expiring credit. It accounts for
 the new refresh times and the requirement that at least one covered allowance be below 80%
-remaining. For Claude, the forecast respects the grant scope and checks whether a regular refresh
-comes first. A model-specific grant can only reclaim usage covered by that grant.
+remaining. `↯` suggests Fast and `↯↯` suggests Ultrafast after the first redemption. The mod
+checks the configured model and its advertised speeds, then applies the documented included-usage
+rates to the observed pace. It suggests the lowest faster tier that lets you complete more work
+by preserving the second reset. Hover for when to use it. See the [Codex included-usage rates](https://learn.chatgpt.com/docs/pricing?codex-pricing-speed=fast).
+
+For Claude, the forecast respects the grant scope and checks whether a regular refresh comes first.
+A model-specific grant can only reclaim usage covered by that grant. Claude Fast uses usage credits
+directly. See [Claude Fast mode](https://code.claude.com/docs/en/fast-mode).
 
 ## The layout
 

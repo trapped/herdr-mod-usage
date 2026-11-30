@@ -39,25 +39,61 @@ from zoneinfo import ZoneInfo
 HOME = Path.home()
 EXTRA_PATH = ":".join(["/opt/homebrew/bin", "/usr/local/bin", str(HOME / ".local/bin")])
 
-# Runs where the Codex login lives; prints the account/rateLimits/read result.
+# Runs where the Codex login lives. Read speed options only when a second expiring reset may matter.
 CODEX = r"""
-import json, os, select, subprocess, sys
+import json, os, select, subprocess, sys, time
 env = dict(os.environ, CODEX_HOME=os.path.expanduser(sys.argv[1]))
 env["PATH"] = sys.argv[2] + ":" + env.get("PATH", "")
 p = subprocess.Popen(["codex", "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                     stderr=subprocess.DEVNULL, text=True, env=env)
+                     stderr=subprocess.DEVNULL, env=env)
 def send(o):
-    p.stdin.write(json.dumps(o) + "\n"); p.stdin.flush()
-send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "herdr-usage", "version": "1"}}})
-send({"method": "initialized"})
-send({"id": 2, "method": "account/rateLimits/read"})
-out = {"error": {"message": "timeout"}}
-while select.select([p.stdout], [], [], 20)[0]:
-    line = p.stdout.readline()
-    if not line: break
-    m = json.loads(line)
-    if m.get("id") == 2: out = m; break
-p.kill()
+    p.stdin.write((json.dumps(o) + "\n").encode()); p.stdin.flush()
+
+buffer = b""
+def read(ids, seconds):
+    global buffer
+    out = {}
+    end = time.monotonic() + seconds
+    while ids - out.keys() and time.monotonic() < end:
+        if not select.select([p.stdout], [], [], max(0, end - time.monotonic()))[0]:
+            break
+        chunk = os.read(p.stdout.fileno(), 65536)
+        if not chunk:
+            break
+        *lines, buffer = (buffer + chunk).split(b"\n")
+        for line in lines:
+            m = json.loads(line)
+            if m.get("id") in ids:
+                out[m["id"]] = m
+    return out
+
+try:
+    send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "herdr-usage", "version": "1"}}})
+    send({"method": "initialized"})
+    send({"id": 2, "method": "account/rateLimits/read"})
+    out = read({2}, 20).get(2, {"error": {"message": "timeout"}})
+    result = out.get("result") or {}
+    credits = (result.get("rateLimitResetCredits") or {}).get("credits") or []
+    now = time.time()
+    expiring = sorted(c["expiresAt"] for c in credits if c.get("status") == "available"
+                      and c.get("resetType") == "codexRateLimits" and (c.get("expiresAt") or 0) > now)
+    if len(expiring) > 1 and expiring[0] < now + 48 * 3600 and expiring[1] < expiring[0] + 7 * 86400:
+        try:
+            send({"id": 3, "method": "config/read", "params": {"includeLayers": False}})
+            send({"id": 4, "method": "model/list", "params": {"limit": 100}})
+            options = read({3, 4}, 5)
+            config = options.get(3, {}).get("result", {}).get("config") or {}
+            listed = options.get(4, {}).get("result", {}).get("data") or []
+            model = next((row for row in listed if not row.get("hidden") and
+                          (row.get("model") == config["model"] if config.get("model") else row.get("isDefault"))), None)
+            if model and config and config.get("model_provider") in (None, "openai"):
+                out["speed"] = {"model": model.get("model"), "current": config.get("service_tier") or model.get("defaultServiceTier"),
+                                "tiers": [tier.get("id") for tier in model.get("serviceTiers", [])]}
+        except (OSError, ValueError, TypeError):
+            pass  # Speed discovery is optional; keep the quota snapshot.
+finally:
+    p.kill()
+    p.wait()
 print(json.dumps(out))
 """
 
@@ -70,6 +106,11 @@ SESSION = 5 * 3600
 HOUR = 3600
 CLAUDE_USAGE = "https://api.anthropic.com/api/oauth/usage"
 RESET_BUFFER = 15 * 60
+CODEX_SPEED_RATES = {
+    "gpt-6.2-astra": (2, 6), "gpt-6.2-sol": (2, 6),
+    "gpt-6-astra": (2.5, 8), "gpt-6.1-sol": (2.5, 8),
+    "gpt-6.1-terra": (2.5, None), "gpt-6-sol": (2.5, None), "gpt-6-luna": (2.5, None),
+}
 
 
 def calendar_month(now, zone=timezone.utc):
@@ -267,7 +308,7 @@ def discover():
         login = codex_login(path)
         if login:
             ident = login[0] or f"{platform.node()}:{path}"
-            accounts.append({"kind": "codex", "label": codex_label(login[1]), "home": path, "who": short(ident)})
+            accounts.append({"kind": "codex", "label": codex_label(login[1]), "home": path, "who": short(ident), "_plan": login[1]})
     try:
         agy = agy_login()
         if agy:
@@ -445,7 +486,25 @@ def codex(acct):
             mins = w.get("windowDurationMins")
             bars.append({"name": window(mins), "used": w["usedPercent"], "resets": w.get("resetsAt"),
                          "window": mins * 60 if mins else None})
-    return bars, result.get("rateLimitResetCredits")
+    return bars, result.get("rateLimitResetCredits"), codex_speeds(limits.get("planType") or acct.get("_plan"), msg.get("speed"))
+
+
+def codex_speeds(plan, speed):
+    # Only self-serve plans with documented included-quota rates. The model catalog gates availability.
+    if plan not in {"plus", "prolite", "pro", "promax"} or not speed or speed["model"] not in CODEX_SPEED_RATES:
+        return ()
+    model = speed["model"]
+    fast, ultrafast = CODEX_SPEED_RATES[model]
+    if plan != "promax" and (plan != "pro" or model != "gpt-6.2-sol"):
+        ultrafast = None
+    current = speed["current"]
+    base = {None: 1, "default": 1, "standard": 1, "fast": fast, "priority": fast, "ultrafast": ultrafast}.get(current)
+    if not base:
+        return ()
+    tiers = set(speed["tiers"])
+    return tuple((name, rate / base) for name, rate, offered in
+                 (("fast", fast, bool(tiers & {"fast", "priority"})), ("ultrafast", ultrafast, "ultrafast" in tiers))
+                 if offered and rate and rate > base)
 
 
 def codex_resets(summary, bars, now):
@@ -468,7 +527,7 @@ def codex_resets(summary, bars, now):
     return {"count": count, "grants": grants, "at": now}
 
 
-def simulate_codex(bars, rates, now, end, actions):
+def simulate_codex(bars, rates, now, end, actions, boost=None):
     """Seconds of work served at the observed pace, with natural refreshes and optional redemptions."""
     used = [min(100, b["used"]) for b in bars]
     resets = [b["resets"] for b in bars]
@@ -487,16 +546,25 @@ def simulate_codex(bars, rates, now, end, actions):
                     if used[i] > 0:
                         used[i], resets[i] = 0, now + bar["window"]
             action = next(actions, math.inf)
-        interval = min(end, action, *resets) - now
+        until = min(end, action, *resets)
+        active_rates = rates
+        if boost:
+            start, stop, factor = boost
+            if now < start:
+                until = min(until, start)
+            elif now < stop:
+                until = min(until, stop)
+                active_rates = [rate * factor for rate in rates]
+        interval = until - now
         # Working uses every active allowance at the same time. The first to run out stops work.
-        work = min(interval, *(max(0, 100 - p) / rate if rate else math.inf for p, rate in zip(used, rates)))
+        work = min(interval, *(max(0, 100 - p) / rate if rate else math.inf for p, rate in zip(used, active_rates)))
         served += work
-        used = [min(100, p + rate * work) for p, rate in zip(used, rates)]
-        now += interval
+        used = [min(100, p + rate * work) for p, rate in zip(used, active_rates)]
+        now = until
     return served, applied
 
 
-def codex_advice(bars, grants, now):
+def codex_advice(bars, grants, now, speeds=()):
     known = [g for g in grants if g["known_scope"]]
     if not known or not bars:
         return {"state": "check"}
@@ -538,16 +606,37 @@ def codex_advice(bars, grants, now):
     second = known[1] if len(known) > 1 else None
     if applied and second and second["expires"] and max(rates) > 0:
         second_at = second["expires"] - RESET_BUFFER
+        if not now < second_at < end:
+            return advice
+        useful_work = max(best_work, baseline)
+        time_to_qualify = 20.1 / max(rates)
         # Estimate when a fresh allowance can again have >20% used, then verify both actions against all windows.
-        paired_at = min(best_at, second_at - 20.1 / max(rates))
-        if now <= paired_at < best_at and second_at < end:
+        paired_at = min(best_at, second_at - time_to_qualify)
+        if now <= paired_at < second_at:
             work, pair = simulate_codex(bars, rates, now, end, (paired_at, second_at))
             if len(pair) == 2:
-                advice["paired"] = paired_at
-                advice["pair_gain"] = round((work - max(best_work, baseline)) / HOUR, 1)
-                if work > max(best_work, baseline) + 1:
+                if paired_at < best_at or work > useful_work + 1:
+                    advice.update(paired=paired_at, pair_gain=round((work - useful_work) / HOUR, 1))
+                if work > useful_work + 1:
                     advice.update(state="due", target=paired_at, recovery=round(pair[0][1]),
                                   gain=round((work - baseline) / HOUR, 1))
+                    useful_work = work
+
+        for mode, factor in speeds:
+            first_at = min(best_at, second_at - time_to_qualify / factor)
+            if first_at < now or first_at >= second_at:
+                continue
+            # Use the faster tier only for the portion needed to qualify for the second reset.
+            duration = (time_to_qualify - (second_at - first_at)) / (factor - 1)
+            if duration <= 0:
+                continue
+            start = max(first_at, second_at - duration)
+            work, pair = simulate_codex(bars, rates, now, end, (first_at, second_at), (start, second_at, factor))
+            if len(pair) == 2 and work > useful_work + 1:
+                advice.update(state="due", target=first_at, recovery=round(pair[0][1]),
+                              gain=round((work - baseline) / HOUR, 1), prefer=first_at > now and usable,
+                              speed=mode, speed_from=start, speed_until=second_at)
+                break  # Prefer the lowest tier that unlocks useful work.
     return advice
 
 
@@ -583,7 +672,7 @@ def claude_advice(bars, grants, cooldown, now):
     return {"state": "hold", "grant": grants[0]} if grants else {"state": "check"}
 
 
-def reset_advice(inventory, bars, kind, now):
+def reset_advice(inventory, bars, kind, now, speeds=()):
     if inventory is None:
         return None
     grants = sorted((g for g in inventory["grants"] if g["expires"] is None or g["expires"] > now),
@@ -596,7 +685,7 @@ def reset_advice(inventory, bars, kind, now):
     elif kind == "claude":
         advice = claude_advice(bars, grants, inventory.get("cooldown"), now)
     else:
-        advice = codex_advice(bars, grants, now)
+        advice = codex_advice(bars, grants, now, speeds)
     return {"count": count, "grants": grants, "at": inventory["at"], "advice": advice}
 
 
@@ -695,17 +784,18 @@ def read_account(acct):
         now = time.time()
         kind = acct["kind"]
         inventory = None
+        speeds = ()
         if kind == "claude":
             data, inventory = claude_read(acct, now)
             bars = claude_bars(data, now)
         elif kind == "codex":
-            bars, summary = codex(acct)
+            bars, summary, speeds = codex(acct)
             inventory = codex_resets(summary, bars, now)
         else:
             bars = agy(acct)
         out["bars"] = [project(b, now) for b in bars]
         if kind != "agy":
-            out["resets"] = reset_advice(inventory, bars, kind, now)
+            out["resets"] = reset_advice(inventory, bars, kind, now, speeds)
     except Exception as e:  # one account failing must not hide the others
         out["error"] = str(e) or type(e).__name__
     return out

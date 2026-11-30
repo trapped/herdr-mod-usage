@@ -73,6 +73,9 @@ function resetBadge(account, now) {
   const stale = account.error || now - (account.at ?? 0) > 2 * REFRESH_MS / 1000 || a.state === "stale";
   const state = stale ? "stale" : a.grant?.expires && a.grant.expires <= now ? "check" : a.state;
   const target = a.target ?? (a.grant?.expires && a.grant.expires - 15 * 60);
+  const speed = state === "due" && target > now ? a.speed : null;
+  const speedName = { fast: "Fast", ultrafast: "Ultrafast" }[speed];
+  const zap = { fast: " ↯", ultrafast: " ↯↯" }[speed] ?? "";
   const status = { use: "Use now", due: target >= now + 30 ? `By ${compact(target, now)}` : "Check now",
     hold: "Hold", check: "Check", stale: "Stale" }[state];
   const nextExpiry = Math.min(...grants.map((g) => g.expires ?? Infinity));
@@ -99,7 +102,9 @@ function resetBadge(account, now) {
     if (state === "due" && a.forecast_end && a.gain === 0) details.push("The regular refresh also covers your current pace. Redeem if you expect extra work.");
     if (a.reason) details.push(a.reason);
     if (a.forecast_end && a.gain > 0) details.push(`About ${a.gain}h more work at this pace through ${resetTime(a.forecast_end)}.`);
-    if (a.paired > now) {
+    if (speedName) {
+      details.push(`After the first reset, use ${speedName} from ${resetTime(a.speed_from)} to ${resetTime(a.speed_until)} as needed to qualify for the second reset.`);
+    } else if (a.paired > now) {
       let effect = "keeps the second reset in play";
       if (a.pair_gain > 0) effect += ` and adds about ${a.pair_gain}h of work`;
       if (a.pair_gain < 0) effect += ` with about ${-a.pair_gain}h less work overall`;
@@ -113,14 +118,15 @@ function resetBadge(account, now) {
     if (a.prefer && state === "due" && target > now) details.push(`Use ${account.label} for flexible work before this deadline.`);
   }
   details.push("Click the badge to open Usage settings.");
-  return { label: `↻${count} · ${status}`, expiry, expiryTone, tip: details.join("\n"), state, url: USAGE_SETTINGS[account.kind] };
+  return { label: `↻${count} · ${status}${zap}`, speedName, expiry, expiryTone,
+    tip: details.join("\n"), state, url: USAGE_SETTINGS[account.kind] };
 }
 
 function badge(r, t, i, collapsed) {
   const color = r.state === "use" ? t.blocked : r.state === "due" ? t.muted : t.dim;
   const expiryColor = r.expiryTone === "urgent" ? t.blocked : r.expiryTone === "soon" ? t.ansi3 : color;
   const label = h_flex().id(`ur-${i}`).gap(3).items_center().text_size(10).text_color(color).cursor_pointer()
-    .accessibility_label(`${r.label} · ${r.expiry} · Open Usage settings`)
+    .accessibility_label([r.label, r.speedName, r.expiry, "Open Usage settings"].filter(Boolean).join(" · "))
     .on_click((_event, cx) => cx.open_url(r.url))
     .child(div().min_w(0).truncate().child(`${r.label} ·`))
     .child(div().flex_none().text_color(expiryColor).child(r.expiry));

@@ -176,6 +176,25 @@ class ResetTests(unittest.TestCase):
         self.assertLess(advice["paired"], advice["target"])
         self.assertEqual(advice["pair_gain"], 0)
 
+    def test_codex_speed_options_use_the_configured_speed_and_plan(self):
+        offered = {"model": "gpt-6.2-sol", "current": "priority", "tiers": ["priority", "ultrafast"]}
+        self.assertEqual(fetch.codex_speeds("pro", offered), (("ultrafast", 3),))
+        self.assertEqual(fetch.codex_speeds("prolite", offered), ())
+        self.assertEqual(fetch.codex_speeds("self_serve_business_prolite", offered), ())
+
+    def test_codex_recommends_the_lowest_speed_that_makes_the_second_reset_useful(self):
+        bars = [self.bar("7d", 86, fetch.WEEK, 47 * self.HOUR)]
+        speeds = (("fast", 2), ("ultrafast", 6))
+        for hours, recommendation in ((40, None), (25, "fast"), (11, "ultrafast")):
+            with self.subTest(second_expires_in=hours):
+                inv = fetch.codex_resets(self.codex(2 * self.HOUR, hours * self.HOUR), bars, self.NOW)
+                advice = fetch.reset_advice(inv, bars, "codex", self.NOW, speeds)["advice"]
+                self.assertEqual(advice.get("speed"), recommendation)
+                if recommendation:
+                    self.assertGreater(advice["gain"], 0)
+                    self.assertLessEqual(advice["target"], advice["speed_from"])
+                    self.assertLess(advice["speed_from"], advice["speed_until"])
+
     def test_codex_recommends_projected_exhaustion_when_it_serves_more_work(self):
         bars = [self.bar("7d", 75, fetch.WEEK, 150 * self.HOUR)]
         inv = fetch.codex_resets(self.codex(24 * self.HOUR), bars, self.NOW)
