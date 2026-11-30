@@ -51,10 +51,11 @@ Hover a row for the details.
 
 ### Banked resets
 
-Available resets appear in the account heading, with guidance to hold, check, or a countdown to
-the suggested redemption time. Hover for that exact time, the expiration, the covered allowances
-and how much they could refill. Click the badge to open the provider's Usage settings and confirm
-the active account there.
+Available resets appear in the account heading. `By` counts down to the suggested redemption time
+and `Exp` counts down to the earliest known expiration. Accounts with no current recommendation
+can show `Hold` alongside an expiration. Hover for the exact times, the covered allowances and how
+much they could refill. Click the badge to open the provider's Usage settings and confirm the
+active account there.
 Herdr's forecast assumes the observed rate of usage continues. It gives expiring credits a
 15-minute buffer and treats overlapping limits as constraints on the same work.
 

@@ -33,7 +33,7 @@ function until(resets) {
   return `resets in ${mins}m`;
 }
 
-// "40m", "14h", "3d": time remaining until a refresh or suggested redemption.
+// "40m", "14h", "3d": time remaining until a quota deadline.
 function compact(target, now = Date.now() / 1000) {
   const mins = Math.round((target - now) / 60);
   if (mins <= 0) return "↺";
@@ -71,8 +71,12 @@ function resetBadge(account, now) {
   const stale = account.error || now - (account.at ?? 0) > 2 * REFRESH_MS / 1000 || a.state === "stale";
   const state = stale ? "stale" : a.grant?.expires && a.grant.expires <= now ? "check" : a.state;
   const target = a.target ?? (a.grant?.expires && a.grant.expires - 15 * 60);
-  const status = { use: "Use now", due: target >= now + 30 ? compact(target, now) : "Check now",
+  const status = { use: "Use now", due: target >= now + 30 ? `By ${compact(target, now)}` : "Check now",
     hold: "Hold", check: "Check", stale: "Stale" }[state];
+  const nextExpiry = Math.min(...grants.map((g) => g.expires ?? Infinity));
+  const missingDetails = count > grants.reduce((sum, g) => sum + g.count, 0);
+  const expiry = nextExpiry === Infinity ? (missingDetails ? "Exp ?" : "No exp")
+    : `Exp ${nextExpiry < now + 30 ? "<1m" : compact(nextExpiry, now)}`;
   const details = grants.map((g) => {
     const refill = Object.entries(g.used).map(([key, percent]) => {
       const name = { five_hour: "5h", seven_day: "7d", seven_day_overage_included: "Fable" }[key] ?? key;
@@ -81,7 +85,7 @@ function resetBadge(account, now) {
     const expiry = g.expires ? `expires ${resetTime(g.expires)}` : "no expiry reported";
     return `${g.count} ${g.scope} · ${expiry}${refill ? ` · ${refill} at last read` : ""}`;
   });
-  if (count > grants.reduce((sum, g) => sum + g.count, 0)) details.push("Some reset details are unavailable.");
+  if (missingDetails) details.push("Some reset details are unavailable.");
   if (stale) details.push(`Refresh pending · last read ${resetTime(info.at)}`);
   else {
     if (state === "use") details.push("Redeem in the provider’s Usage settings to keep working.");
@@ -104,14 +108,15 @@ function resetBadge(account, now) {
     if (a.prefer && state === "due" && target > now) details.push(`Use ${account.label} for flexible work before this deadline.`);
   }
   details.push("Click the badge to open Usage settings.");
-  return { count, label: `↻${count} · ${status}`, tip: details.join("\n"), state, url: USAGE_SETTINGS[account.kind] };
+  return { label: `↻${count} · ${status} · ${expiry}`, tip: details.join("\n"), state, url: USAGE_SETTINGS[account.kind] };
 }
 
 function badge(r, t, i, collapsed) {
   const color = r.state === "use" ? t.blocked : r.state === "due" ? t.muted : t.dim;
-  return div().id(`ur-${i}`).flex_none().text_size(10).text_color(color).cursor_pointer()
+  const label = div().id(`ur-${i}`).text_size(10).text_color(color).cursor_pointer()
     .accessibility_label(`${r.label} · Open Usage settings`)
-    .on_click((_event, cx) => cx.open_url(r.url)).child(collapsed ? `↻${r.count}` : r.label);
+    .on_click((_event, cx) => cx.open_url(r.url)).child(r.label);
+  return collapsed ? label.flex_1().truncate() : label.flex_none();
 }
 
 export default class Usage extends View {
