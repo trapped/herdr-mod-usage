@@ -7,7 +7,9 @@ ships a layout.json with one edit:
 
   {"insert_before": "<block id>", "block": {...}}   put a block in front of that one
   {"replace_mod": "<mod>", "build": "<script>"}     show this mod wherever <mod> is shown;
-                                                    "build" runs first and must exit 0
+                                                    "build" runs first and must exit 0;
+                                                    optional "props": only where <mod> is shown
+                                                    with these props
 
 An edit that does not apply is skipped, and the rest of the layout is still written.
 Mods run this on every start, so the layout follows Herdr updates. Once, by hand:
@@ -45,7 +47,9 @@ def apply(layout, edit, mod):
             if "insert_before" in edit and child.get("id") == edit["insert_before"]:
                 children.insert(i, edit["block"])
                 return True
-        if "replace_mod" in edit and (node.get("content") or {}).get("mod") == edit["replace_mod"]:
+        content = node.get("content") or {}
+        if ("replace_mod" in edit and content.get("mod") == edit["replace_mod"]
+                and all((content.get("props") or {}).get(k) == v for k, v in (edit.get("props") or {}).items())):
             node["content"]["mod"] = mod.name
             done = True
     return done
