@@ -13,6 +13,7 @@ Output: {"at": <unix>,
 A bar is {"name", "used", "resets", "window", "projected", "runs_out"}: `projected` is the percent left at
 reset if the pace so far in this window continues, `runs_out` when it would hit zero first.
 Rows with an absolute amount carry `value` in place of `used` and may carry `expires`.
+Cached quota rows carry their original observation time in `at`.
 How each source works: README.md.
 """
 import base64
@@ -105,6 +106,7 @@ WEEK = 7 * 86400
 SESSION = 5 * 3600
 HOUR = 3600
 CLAUDE_USAGE = "https://api.anthropic.com/api/oauth/usage"
+CLAUDE_FRESH = 5 * 60
 RESET_BUFFER = 15 * 60
 CODEX_SPEED_RATES = {
     "gpt-6.2-astra": (2, 6), "gpt-6.2-sol": (2, 6),
@@ -211,14 +213,23 @@ def short_hash8(path):
     return hashlib.sha256(path.encode()).hexdigest()[:8]
 
 
-def claude_identity(path):
+def claude_configs(path):
     files = [Path(path) / ".claude.json"]
     if path == str(HOME / ".claude"):
         files.append(HOME / ".claude.json")
     for f in files:
         try:
-            oa = json.loads(f.read_text()).get("oauthAccount") or {}
+            config = json.loads(f.read_text())
         except (OSError, ValueError):
+            continue
+        if isinstance(config, dict):
+            yield config
+
+
+def claude_identity(path):
+    for config in claude_configs(path):
+        oa = config.get("oauthAccount")
+        if not isinstance(oa, dict):
             continue
         if oa.get("accountUuid"):
             return oa["accountUuid"]
@@ -399,25 +410,46 @@ def retry_delay(error, now):
     return max(5 * 60, delay) if math.isfinite(delay) else HOUR
 
 
-def claude_read(acct, now):
-    # The cache is shared by fleet reads arriving on the machine that owns this login.
-    # It stores only normalized grant inventory and retry times, never credentials.
-    cache = HOME / ".cache" / "herdr-usage"
-    try:
-        cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd = os.open(cache / ("claude-" + short(acct["who"]) + ".json"), os.O_RDWR | os.O_CREAT, 0o600)
-    except OSError:
-        return claude_usage(acct), None
-    with os.fdopen(fd, "r+") as store:
-        fcntl.flock(store, fcntl.LOCK_EX)
+def claude_native_snapshot(acct, now):
+    for config in claude_configs(acct["dir"]):
+        snapshot = config.get("cachedUsageUtilization")
+        if not isinstance(snapshot, dict):
+            continue
+        owner = snapshot.get("accountUuid")
+        if not isinstance(owner, str) or short(owner) != acct["who"]:
+            continue
+        fetched = snapshot.get("fetchedAtMs")
+        data = snapshot.get("utilization")
+        if not number(fetched) or not 0 <= now - fetched / 1000 < HOUR or not isinstance(data, dict):
+            continue
+        at = fetched / 1000
         try:
-            saved = json.load(store)
-        except ValueError:
-            saved = {}
-        if not isinstance(saved, dict):
-            saved = {}
-        if saved.get("retry_at", 0) > now:
-            raise RuntimeError("http 429")
+            bars = claude_bars(data, at)
+            inventory = claude_resets(data, at)
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if bars:
+            return {"at": at, "bars": bars}, inventory
+    return {}, None
+
+
+def claude_read_cached(acct, now, saved):
+    native, inventory = claude_native_snapshot(acct, now)
+    if inventory is not None and inventory["at"] > (saved.get("resets") or {}).get("at", 0):
+        saved["resets"] = inventory
+    snapshot = max(native, saved.get("snapshot") or {}, key=lambda s: s.get("at", 0))
+    at = snapshot.get("at", 0)
+    bars = [b for b in snapshot.get("bars", []) if not b["resets"] or b["resets"] > now]
+    if bars and 0 <= now - at < CLAUDE_FRESH:
+        return bars, saved.get("resets"), at, None
+
+    error = None
+    expires = acct["_oauth"].get("expiresAt")
+    if number(expires) and expires <= now * 1000:
+        error = "Run /usage in Claude Code"
+    elif saved.get("retry_at", 0) > now:
+        error = "Claude usage rate limited"
+    else:
         version = None
         if saved.get("check_at", 0) <= now:
             version = claude_version(acct)
@@ -434,13 +466,43 @@ def claude_read(acct, now):
                 inventory = claude_resets(data, now)
                 if inventory is not None:
                     saved["resets"] = inventory
-            return data, saved.get("resets")
+            bars = claude_bars(data, now)
+            saved["snapshot"] = {"at": now, "bars": bars}
+            return bars, saved.get("resets"), now, None
         except urllib.error.HTTPError as e:
             if e.code == 429:
                 saved["retry_at"] = now + retry_delay(e, now)
-            if e.code == 401:
+                error = "Claude usage rate limited"
+            elif e.code == 401:
                 saved.pop("resets", None)
-            raise RuntimeError("login expired" if e.code == 401 else f"http {e.code}") from None
+                error = "Run /usage in Claude Code"
+            else:
+                error = f"http {e.code}"
+        except (urllib.error.URLError, TimeoutError):
+            error = "Claude usage request failed"
+    if bars and 0 <= now - at < HOUR:
+        return bars, saved.get("resets"), at, error
+    return [], None, None, error
+
+
+def claude_read(acct, now):
+    # Fleet reads on the login's machine share normalized quota data and retry times.
+    cache = HOME / ".cache" / "herdr-usage"
+    try:
+        cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(cache / ("claude-" + short(acct["who"]) + ".json"), os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        return claude_read_cached(acct, now, {})
+    with os.fdopen(fd, "r+") as store:
+        fcntl.flock(store, fcntl.LOCK_EX)
+        try:
+            saved = json.load(store)
+        except ValueError:
+            saved = {}
+        if not isinstance(saved, dict):
+            saved = {}
+        try:
+            return claude_read_cached(acct, now, saved)
         finally:
             store.seek(0)
             json.dump(saved, store)
@@ -786,14 +848,15 @@ def read_account(acct):
         inventory = None
         speeds = ()
         if kind == "claude":
-            data, inventory = claude_read(acct, now)
-            bars = claude_bars(data, now)
+            bars, inventory, at, out["error"] = claude_read(acct, now)
+            if at is not None:
+                out["at"] = at
         elif kind == "codex":
             bars, summary, speeds = codex(acct)
             inventory = codex_resets(summary, bars, now)
         else:
             bars = agy(acct)
-        out["bars"] = [project(b, now) for b in bars]
+        out["bars"] = [project(b, out.get("at", now)) for b in bars]
         if kind != "agy":
             out["resets"] = reset_advice(inventory, bars, kind, now, speeds)
     except Exception as e:  # one account failing must not hide the others
@@ -910,7 +973,7 @@ def collect():
             if kept is None:
                 accounts[key] = a
             else:
-                if not kept["bars"] and a["bars"]:  # prefer the machine that could read it
+                if a["bars"] and (not kept["bars"] or (kept["error"] and not a["error"])):
                     a["also"] = kept["also"] + [kept["machine"]]
                     accounts[key] = a
                 else:

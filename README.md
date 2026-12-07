@@ -86,24 +86,23 @@ Herdr updates. If an edit no longer fits, it is skipped and the rest is still wr
 Each config dir has its own login. Claude Code stores its OAuth token in the macOS keychain
 under the service name `Claude Code-credentials-<first 8 hex of sha256(config dir path)>`, with
 `Claude Code-credentials` as the fallback. The secret is JSON; the token is
-`claudeAiOauth.accessToken`.
-
-```sh
-tok=$(security find-generic-password -s "$service" -w | jq -r .claudeAiOauth.accessToken)
-curl -s https://api.anthropic.com/api/oauth/usage \
-  -H "Authorization: Bearer $tok" -H "anthropic-beta: oauth-2025-04-20"
-```
+`claudeAiOauth.accessToken`. On other platforms it comes from the config directory's
+`.credentials.json`.
 
 | Account type | Fields used |
 |---|---|
 | Subscription | `limits[]`: `percent` (used) and `resets_at`; `kind` is `session` (5-hour), `weekly_all` (7-day) or `weekly_scoped`, whose `scope.model.display_name` names the model. Older shape: `five_hour` and `seven_day` with `utilization` |
 | Enterprise | those are empty; `extra_usage.utilization` is the percent of the monthly limit, which resets at 00:00 UTC on the first of the next month |
 
-`fetch.py` reads the token and calls the endpoint in one process, so the token never appears on
-a command line. It requests banked reset details with `cedar_ember=1` and the installed Claude Code
-version at most once an hour per account on the owning machine. The cache contains normalized grant
-data and honors the provider's `Retry-After` header. Grant eligibility and scope come from
-`usable_now`, `clears`, and `percent_used`.
+Herdr can reuse Claude Code's account-matched `/usage` snapshot from `.claude.json`. It also shares
+its own successful reads across the fleet for five minutes. If a refresh fails, snapshots up to
+one hour old can supply stale bars for windows that are still open. Open `/usage` in Claude Code
+to refresh the snapshot and let Claude Code renew an expired access token.
+
+`fetch.py` reads the token and calls `/api/oauth/usage` in one process. It honors the provider's
+`Retry-After` header and requests banked reset details with `cedar_ember=1` and the installed
+Claude Code version at most once an hour per account on the owning machine. Grant eligibility and
+scope come from `usable_now`, `clears`, and `percent_used`.
 
 ### Codex
 

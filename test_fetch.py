@@ -141,6 +141,81 @@ class ProjectionTests(unittest.TestCase):
 
 
 class ClaudeUsageTests(unittest.TestCase):
+    NOW = 1800000000
+
+    def setUp(self):
+        self.home = Home(self)
+        path = self.home.claude(".claude", uuid="current", in_home_json=True)
+        self.account = {"kind": "claude", "dir": path, "who": fetch.short("current"),
+                        "_oauth": {"accessToken": "token"}}
+        self.native = self.home.path / ".claude.json"
+        self.data = {"seven_day": {"utilization": 4, "resets_at": "2027-01-19T00:00:00Z"}}
+        self.rate_limited = HTTPError(fetch.CLAUDE_USAGE, 429, "Too Many Requests", {"Retry-After": "1200"}, None)
+
+    def snapshot(self, age, owner="current"):
+        self.native.write_text(json.dumps({
+            "oauthAccount": {"accountUuid": "current"},
+            "cachedUsageUtilization": {"accountUuid": owner, "fetchedAtMs": (self.NOW - age) * 1000,
+                                       "utilization": self.data},
+        }))
+
+    def test_native_snapshot_can_supply_usage_during_existing_backoff(self):
+        with patch.object(fetch, "claude_version", return_value=None), \
+                patch.object(fetch, "claude_usage", side_effect=self.rate_limited) as remote, \
+                patch.object(fetch.time, "time", return_value=self.NOW):
+            fetch.read_account(self.account)
+            self.snapshot(3)
+            row = fetch.read_account(self.account)
+        remote.assert_called_once()
+        self.assertIsNone(row["error"])
+        self.assertEqual(row["at"], self.NOW - 3)
+        self.assertEqual(row["bars"][0]["used"], 4)
+
+    def test_stale_native_snapshot_keeps_bars_when_throttled(self):
+        self.snapshot(350)
+        with patch.object(fetch, "claude_version", return_value=None), \
+                patch.object(fetch, "claude_usage", side_effect=self.rate_limited), \
+                patch.object(fetch.time, "time", return_value=self.NOW):
+            row = fetch.read_account(self.account)
+        self.assertTrue(row["error"])
+        self.assertEqual(row["at"], self.NOW - 350)
+        self.assertEqual(row["bars"][0]["used"], 4)
+
+    def test_snapshot_from_a_different_account_is_ignored(self):
+        self.snapshot(3, owner="previous")
+        with patch.object(fetch, "claude_version", return_value=None), \
+                patch.object(fetch, "claude_usage", return_value={}) as remote, \
+                patch.object(fetch.time, "time", return_value=self.NOW):
+            row = fetch.read_account(self.account)
+        remote.assert_called_once()
+        self.assertEqual(row["bars"], [])
+
+    def test_successful_fleet_reads_reuse_the_same_snapshot(self):
+        with patch.object(fetch, "claude_version", return_value=None), \
+                patch.object(fetch, "claude_usage", return_value=self.data) as remote, \
+                patch.object(fetch.time, "time", side_effect=[self.NOW, self.NOW + 1]):
+            first = fetch.read_account(self.account)
+            second = fetch.read_account(self.account)
+        remote.assert_called_once()
+        self.assertEqual(first, second)
+
+    def test_expired_access_token_does_not_make_a_usage_request(self):
+        self.account["_oauth"]["expiresAt"] = (self.NOW - 1) * 1000
+        with patch.object(fetch, "claude_usage") as remote, \
+                patch.object(fetch.time, "time", return_value=self.NOW):
+            row = fetch.read_account(self.account)
+        remote.assert_not_called()
+        self.assertEqual(row["error"], "Run /usage in Claude Code")
+
+    def test_cached_window_is_dropped_after_it_resets(self):
+        self.data["five_hour"] = {"utilization": 99, "resets_at": "2027-01-15T08:00:00Z"}
+        self.snapshot(3)
+        with patch.object(fetch, "claude_usage") as remote, \
+                patch.object(fetch.time, "time", return_value=self.NOW):
+            row = fetch.read_account(self.account)
+        remote.assert_not_called()
+        self.assertEqual([bar["name"] for bar in row["bars"]], ["7d"])
+
     def test_enterprise_monthly_spend_has_a_utc_reset(self):
         now = datetime(2026, 12, 29, tzinfo=timezone.utc).timestamp()
         reset = datetime(2027, 1, 1, tzinfo=timezone.utc).timestamp()
@@ -240,14 +315,12 @@ class ResetTests(unittest.TestCase):
     def test_claude_429_backoff_is_shared_across_reads(self):
         Home(self)
         error = HTTPError(fetch.CLAUDE_USAGE, 429, "Too Many Requests", {"Retry-After": "1200"}, None)
-        acct = {"who": "test"}
+        acct = {"who": "test", "dir": str(fetch.HOME / ".claude"), "_oauth": {}}
         with patch.object(fetch, "claude_version", return_value="2.1.332"), \
                 patch.object(fetch, "claude_usage", side_effect=[error, {}]) as read:
-            with self.assertRaisesRegex(RuntimeError, "429"):
-                fetch.claude_read(acct, self.NOW)
-            with self.assertRaisesRegex(RuntimeError, "429"):
-                fetch.claude_read(acct, self.NOW + 1199)
-            fetch.claude_read(acct, self.NOW + 1200)
+            self.assertEqual(fetch.claude_read(acct, self.NOW)[-1], "Claude usage rate limited")
+            self.assertEqual(fetch.claude_read(acct, self.NOW + 1199)[-1], "Claude usage rate limited")
+            self.assertIsNone(fetch.claude_read(acct, self.NOW + 1200)[-1])
         self.assertEqual([call.args[-1] for call in read.call_args_list], ["2.1.332", None])
 
 

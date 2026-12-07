@@ -159,11 +159,11 @@ export default class Usage extends View {
         const old = this.data?.accounts ?? [];
         for (const a of data.accounts) {
           const prev = old.find((o) => o.id === a.id);
-          if (a.error && prev) {
+          if (a.error && prev && (!a.bars.length || (prev.at ?? this.data.at) > a.at)) {
             a.bars = prev.bars;
             a.resets = prev.resets;
             a.at = prev.at ?? this.data.at;
-          } else a.at = data.at;
+          } else a.at ??= data.at;
         }
         // An unreachable machine keeps its accounts too, stale, unless another machine now reports them.
         for (const m of data.machines ?? []) {
