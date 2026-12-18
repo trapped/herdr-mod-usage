@@ -122,7 +122,7 @@ With agy 1.1.11 or later, the panel reads the built-in JSON reports from
 `agy --print /usage --output-format json` and `agy --print /credits --output-format json`.
 These reports take no model turn. Model bars show remaining quota and reset times. The short labels
 `G`, `3P`, and `A` stand for Gemini, Claude/GPT, and Argon. Hover for the full model group name.
-The AI credits row shows the balance and expiration when the CLI reports them.
+The AI credits row appears only for positive balances and includes the expiration when available.
 
 If the panel misses a working personal login, set `{"cli_login": true}` in
 `~/.config/herdr-app/usage-agy.json` to skip macOS Keychain detection.

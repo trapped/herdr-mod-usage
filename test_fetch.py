@@ -346,10 +346,11 @@ class AgyUsageTests(unittest.TestCase):
         self.assertEqual((session["name"], session["used"], session["window"], session["resets"]),
                          ("G 5h", 100, fetch.SESSION, reset - 3600))
 
-    def test_credits_keep_a_zero_balance_and_its_expiration(self):
-        row, = fetch.agy_credits({"remaining_credits": 0, "expires_at": "2026-12-01T08:00:00Z"})
-        self.assertEqual(row["value"], "0 credits")
+    def test_credits_show_only_positive_balances_with_expiration(self):
+        row, = fetch.agy_credits({"remaining_credits": 12, "expires_at": "2026-12-01T08:00:00Z"})
+        self.assertEqual(row["value"], "12 credits")
         self.assertEqual(row["expires"], datetime(2026, 12, 1, 8, tzinfo=timezone.utc).timestamp())
+        self.assertEqual(fetch.agy_credits({"remaining_credits": 0}), [])
         self.assertEqual(fetch.agy_credits({}), [])
 
     def test_report_accepts_builtin_json_and_rejects_model_output(self):

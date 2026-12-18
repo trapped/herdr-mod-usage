@@ -806,7 +806,7 @@ def agy_quota(report, now):
 
 def agy_credits(report):
     balance = report.get("remaining_credits")
-    if not number(balance) or balance < 0:
+    if not number(balance) or balance <= 0:
         return []
     return [{"name": "AI", "title": "AI credits", "value": f"{balance:g} credits",
              "expires": timestamp(report.get("expires_at") or report.get("expiration_time") or report.get("expiration_date")),
