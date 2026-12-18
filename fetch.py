@@ -295,12 +295,16 @@ def agy_login():
         return {"kind": "agy", "label": "Antigravity Vertex", "who": short(project),
                 "_binary": binary, "_agy": settings}
 
-    if sys.platform != "darwin" or not (HOME / ".gemini/antigravity-cli/settings.json").is_file():
-        return None
-    # Test for the existing keychain record without asking for its password.
-    login = subprocess.run(["security", "find-generic-password", "-s", "gemini", "-a", "antigravity"],
-                           capture_output=True, timeout=5)
-    if login.returncode == 0:
+    if settings.get("cli_login") is True:
+        signed_in = True  # Explicit opt-in delegates authentication to the CLI.
+    else:
+        if sys.platform != "darwin" or not (HOME / ".gemini/antigravity-cli/settings.json").is_file():
+            return None
+        # Test for the existing keychain record without asking for its password.
+        login = subprocess.run(["security", "find-generic-password", "-s", "gemini", "-a", "antigravity"],
+                               capture_output=True, timeout=5)
+        signed_in = login.returncode == 0
+    if signed_in:
         return {"kind": "agy", "label": "Antigravity", "who": short(platform.node()),
                 "_binary": binary, "_agy": {}}
     return None

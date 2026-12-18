@@ -124,6 +124,9 @@ These reports take no model turn. Model bars show remaining quota and reset time
 `G`, `3P`, and `A` stand for Gemini, Claude/GPT, and Argon. Hover for the full model group name.
 The AI credits row shows the balance and expiration when the CLI reports them.
 
+If the panel misses a working personal login, set `{"cli_login": true}` in
+`~/.config/herdr-app/usage-agy.json` to skip macOS Keychain detection.
+
 For a Google Cloud project, create `~/.config/herdr-app/usage-agy.json`, next to the
 `mods` directory. Set `adc_project` to the project ID and optionally set `location` (defaults to
 `global`). Sign in with Application Default Credentials and set their quota project to match.

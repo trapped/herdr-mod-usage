@@ -325,6 +325,13 @@ class ResetTests(unittest.TestCase):
 
 
 class AgyUsageTests(unittest.TestCase):
+    def test_explicit_cli_login_skips_keychain_detection(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(fetch.os.environ, {"HERDR_APP_HOME": root}), \
+                patch.object(fetch.shutil, "which", return_value="/bin/agy"), patch.object(fetch.subprocess, "run") as run:
+            (Path(root) / "usage-agy.json").write_text('{"cli_login": true}')
+            self.assertEqual(fetch.agy_login()["_binary"], "/bin/agy")
+            run.assert_not_called()
+
     def test_quota_groups_keep_their_windows_and_reset_times(self):
         reset = datetime(2026, 12, 1, 8, tzinfo=timezone.utc).timestamp()
         report = {"groups": [{"name": "Gemini Models", "buckets": [
