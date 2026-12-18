@@ -369,9 +369,11 @@ class AgyUsageTests(unittest.TestCase):
         account = {"_binary": "/bin/agy", "_agy": {"adc_project": "example-project",
                    "monthly_cap": {"amount": 100, "currency": "EUR"}}}
         with patch.object(fetch.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "1.5.18")), \
-                patch.object(fetch, "agy_report", side_effect=[{"groups": []}, {}]) as read, \
+                patch.object(fetch, "agy_report", return_value={"groups": []}) as read, \
                 patch.object(fetch.time, "time", return_value=now):
             row, = fetch.agy(account)
+        read.assert_called_once()
+        self.assertEqual(read.call_args.args[1], "usage")
         self.assertEqual(read.call_args.args[2]["GOOGLE_CLOUD_QUOTA_PROJECT"], "example-project")
         self.assertEqual(row["value"], "€100 cap")
         self.assertEqual(row["resets"], now + 3600)

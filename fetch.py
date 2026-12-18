@@ -830,7 +830,9 @@ def agy(acct):
 
     now = time.time()
     bars = agy_quota(agy_report(binary, "usage", env), now)
-    bars.extend(agy_credits(agy_report(binary, "credits", env)))
+    # Vertex billing is separate from personal AI credits.
+    if not settings.get("adc_project"):
+        bars.extend(agy_credits(agy_report(binary, "credits", env)))
     cap = settings.get("monthly_cap") or {}
     if number(cap.get("amount")) and cap["amount"] >= 0:
         resets, _ = calendar_month(now, ZoneInfo("America/Los_Angeles"))
