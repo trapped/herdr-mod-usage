@@ -188,7 +188,9 @@ export default class Usage extends View {
 
   render() {
     const t = theme();
-    const collapsed = (find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
+    const width = find(layout(), "sidebar")?.size?.px;
+    const collapsed = (width ?? Infinity) < 160;
+    const padding = collapsed ? 6 : 16;
     const now = Date.now() / 1000;
     const rows = [];
     const groups = new Map((this.data?.machines ?? []).map((m) => [m.id, []]));
@@ -215,18 +217,25 @@ export default class Usage extends View {
     const want = Math.max(1, rows.length) * ROW + gaps + PAD * 2 + 1;
     if (id && rows.length && find(layout(), id)?.size?.px !== want) run("layout.resize", { id, px: want });
 
-    const root = v_flex().size_full().bg(t.chrome).border_t(1).border_color(t.border).px(collapsed ? 6 : 16).py(PAD).text_size(11.5);
+    const root = v_flex().size_full().bg(t.chrome).border_t(1).border_color(t.border).px(padding).py(PAD).text_size(11.5);
     if (!rows.length) return root.justify_center().text_color(t.dim).child(collapsed ? "" : (this.data ? "No accounts configured" : "Reading quota…"));
 
-    return root.children(rows.map((r, i) => {
+    return root.children(rows.flatMap((r, i) => {
       if (r.heading !== undefined) {
         const tip = r.reset ? [r.heading, r.where, r.reset.tip].filter(Boolean).join("\n") : `${r.heading} · ${r.where}`;
-        const heading = h_flex().id(`uh-${i}`).h(ROW).mt(r.gap).flex_none().gap(6).items_center().tooltip(tip);
-        if (collapsed) return heading.when(Boolean(r.reset), (el) => el.child(badge(r.reset, t, i, true)));
-        return heading
+        const separate = r.gap === GROUP_GAP;
+        const heading = h_flex().id(`uh-${i}`).h(ROW).mt(separate ? 0 : r.gap).flex_none().gap(6).items_center().tooltip(tip);
+        const label = collapsed ? heading.when(Boolean(r.reset), (el) => el.child(badge(r.reset, t, i, true)))
+          : heading
           .child(div().flex_1().truncate().text_color(t.muted).child(r.heading))
           .when(Boolean(r.reset), (el) => el.child(badge(r.reset, t, i, false)))
           .when(Boolean(r.group), (el) => el.child(div().flex_none().truncate().text_size(10).text_color(t.dim).child(r.group)));
+        if (!separate) return label;
+        // Center a dashed rule inside the existing machine gap.
+        const count = Math.max(1, Math.round(((width ?? 260) - 2 * padding) / 9));
+        const divider = h_flex().h(GROUP_GAP).flex_none().items_center().gap(4)
+          .children(Array.from({ length: count }, () => div().flex_1().h(1).bg(t.border)));
+        return [divider, label];
       }
       if (r.value !== undefined) {
         const deadline = r.expires || r.resets;
